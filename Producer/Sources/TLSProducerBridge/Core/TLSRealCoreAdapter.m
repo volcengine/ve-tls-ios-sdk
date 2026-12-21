@@ -42,7 +42,7 @@ static const NSInteger kTLSMaxBufferBytes = 256 * 1024 * 1024;
 static const NSInteger kTLSMaxSendConcurrency = 8;
 static NSString *const kTLSProcessLockFileName = @".ios-producer.lock";
 static NSString *const kTLSCoreLeaseFileName = @"lease";
-static const char *const kTLSProducerUserAgent = "volc-tls-ios/producer/v2.0.4";
+static const char *const kTLSProducerUserAgent = "volc-tls-ios/producer/v2.0.5";
 
 /// The callback context is deliberately independent from the adapter object.
 /// C Core stores a raw user pointer; keeping this object alive through Core
@@ -910,6 +910,7 @@ static BOOL TLSValidEndpoint(NSString *endpoint) {
                        persistentDirectory:(nullable NSString *)persistentDirectory
                            maxLogAgeSeconds:(NSInteger)maxLogAgeSeconds
                           expiredLogPolicy:(NSInteger)expiredLogPolicy
+                  rewriteLogTimeToSendTime:(BOOL)rewriteLogTimeToSendTime
                          authFailurePolicy:(NSInteger)authFailurePolicy
                              diagnosticSink:(nullable TLSRealCoreAdapterDiagnosticHandler)diagnosticSink
                              callbackQueue:(dispatch_queue_t)callbackQueue
@@ -1150,6 +1151,7 @@ static BOOL TLSValidEndpoint(NSString *endpoint) {
     cConfig.retry_policy.max_interval_ms = cRetryMax;
     cConfig.memory_retry_retention_ms = cRetention;
     cConfig.retry_transient_http_errors = retryTransientHTTPResponses ? 1 : 0;
+    cConfig.rewrite_log_time_on_send = rewriteLogTimeToSendTime ? 1 : 0;
     cConfig.bound_request_timeout_to_retry_budget = 1;
     cConfig.delivery_diagnostic = diagnosticSink ? tls_delivery_diagnostic : NULL;
     cConfig.delivery_diagnostic_param = (__bridge void *)_callbackContext;

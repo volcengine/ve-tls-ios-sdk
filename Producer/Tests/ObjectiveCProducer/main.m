@@ -16,7 +16,7 @@
 @import VolcengineTLSProducer;
 
 static NSString *const TLSExpectedProducerUserAgent =
-    @"volc-tls-ios/producer/v2.0.4";
+    @"volc-tls-ios/producer/v2.0.5";
 static NSString *const TLSExpectedAPIVersion = @"0.3.0";
 
 static void TLSRequire(BOOL condition, NSString *message) {
@@ -612,7 +612,8 @@ static TLSProducerConfiguration *TLSMakeConfiguration(void) {
                configuration.requestIdleTimeout == 50.0 &&
                configuration.retryTransientHTTPResponses &&
                configuration.memoryRetryRetention == 0.0 &&
-               configuration.maxLogAge == 0.0,
+               configuration.maxLogAge == 0.0 &&
+               !configuration.rewriteLogTimeToSendTime,
                @"Objective-C delivery defaults do not match the Swift contract");
     TLSDestination *destination = [[TLSDestination alloc]
         initWithEndpoint:@"https://objc-producer.invalid"

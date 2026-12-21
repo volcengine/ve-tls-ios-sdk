@@ -128,6 +128,7 @@ internal final class RealCoreAdapter: CoreAdapter, @unchecked Sendable {
                 persistentDirectory: persistentDirectory,
                 maxLogAgeSeconds: Int(configuration.maxLogAge),
                 expiredLogPolicy: configuration.expiredLogPolicy == .drop ? 1 : 0,
+                rewriteLogTimeToSendTime: configuration.rewriteLogTimeToSendTime,
                 authFailurePolicy: configuration.unauthorizedPolicy == .drop ? 1 : 0,
                 diagnosticSink: sink,
                 callbackQueue: callbackDeliveryQueue)
@@ -573,6 +574,10 @@ internal final class RealCoreAdapter: CoreAdapter, @unchecked Sendable {
                 return .internal("C Core could not retain a pending batch")
             case "memoryallocfailed", "clienterror", "credentialsrefreshfailed":
                 return .internal("C Core failed before starting the HTTP request")
+            case "invalidprotobuf", "payloadintegrityfailed":
+                return .internal("C Core rejected a corrupted batch payload before sending")
+            case "walrereadfailed", "walrecordmismatch":
+                return .persistence("C Core WAL record verification failed")
             default:
                 break
             }

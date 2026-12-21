@@ -9,6 +9,7 @@
 #include "ve_tls_pool.h"
 #include "ve_tls_snapshot.h"
 #include "ve_tls_persistent.h"
+#include "ve_tls_payload_alloc.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -24,6 +25,8 @@ typedef struct {
     char * hash_key;
     unsigned char * data;
     size_t size;
+    uint32_t raw_body_crc32;
+    ve_tls_wal_span wal_span;
 } ve_tls_log_item;
 
 typedef struct ve_tls_log_group_builder ve_tls_log_group_builder;
@@ -33,6 +36,8 @@ struct ve_tls_log_group_builder {
     unsigned char * logs;
     size_t logs_len;
     size_t logs_cap;
+    uint32_t logs_crc;
+    uint8_t integrity_failed;
     int32_t log_count;
     int64_t earliest;
     int64_t latest;
@@ -43,6 +48,11 @@ struct ve_tls_log_group_builder {
     int64_t end_id;
     int64_t first_append_ms;
     int recovered;
+    ve_tls_wal_span wal_span;
+    ve_tls_wal_span *wal_more; /* positions after the first, in admission ID order */
+    size_t wal_count;
+    size_t wal_more_cap;
+    int key_slot_reserved;
     ve_tls_log_group_builder * next;
 };
 
@@ -60,8 +70,12 @@ typedef struct {
     int32_t partition_id;
     unsigned char * precompressed;
     size_t precompressed_size;
-    ve_tls_obj_pool * body_pool;
-    ve_tls_obj_pool * precompressed_pool;
+    uint32_t raw_body_crc32;
+    unsigned char wire_md5[16];
+    uint8_t has_raw_body_crc32;
+    uint8_t has_wire_md5;
+    uint8_t integrity_failed;
+    uint8_t is_raw;
     /* Number of completed, bounded retry cycles for a durable batch. This is
      * process-local scheduling state only; the WAL remains the source of
      * truth across producer restarts. */
@@ -74,6 +88,15 @@ typedef struct {
     int32_t memory_retry_retained;
     int64_t delivery_start_ms;
     int64_t memory_retry_deadline_ms;
+    /* Preserved retry-cycle state across key-level rate-limit / breaker defers. */
+    int32_t retry_defer_attempts;
+    int64_t retry_defer_start_ms;
+    int32_t retry_defer_transport_attempted;
+    /* Last actually transmitted raw/wire payload sizes (updated only when do_request is called). */
+    size_t last_actual_send_body_size;
+    size_t last_actual_raw_body_size;
+    /* Key-queue reservation ownership transferred from builder seal / raw pop through send_queue. */
+    int key_slot_reserved;
     /* Diagnostic-only association. These fields never enter the HTTP request. */
     uint64_t diagnostic_attempt_id;
     int64_t diagnostic_attempt_monotonic_ms;
@@ -98,7 +121,9 @@ typedef struct {
     size_t head;
     size_t tail;
     size_t count;
+    size_t in_transit;
     int stop;
+    _Atomic uint64_t wake_seq;
 } ve_tls_send_queue;
 
 typedef struct {
@@ -106,6 +131,22 @@ typedef struct {
     ve_tls_log_group_builder * batch;
     int force_flush;
 } ve_tls_ingress_task;
+
+typedef struct ve_tls_rl_byte_lease_node ve_tls_rl_byte_lease_node;
+struct ve_tls_rl_byte_lease_node {
+    double bytes;
+    double peak_tokens;
+    int active;
+    ve_tls_rl_byte_lease_node * prev;
+    ve_tls_rl_byte_lease_node * next;
+};
+
+typedef struct ve_tls_rl_byte_lease ve_tls_rl_byte_lease;
+struct ve_tls_rl_byte_lease {
+    ve_tls_rl_byte_lease_node base;
+    ve_tls_rl_byte_lease_node extra;
+    ve_tls_rl_byte_lease_node req;
+};
 
 typedef struct ve_tls_key_queue ve_tls_key_queue;
 
@@ -117,16 +158,25 @@ struct ve_tls_key_queue {
     size_t head;
     size_t tail;
     size_t count;
+    size_t reserved_pending;
     int32_t inflight;
     int32_t ready;
     int64_t rl_last_ms;
     double rl_req_tokens;
     double rl_byte_tokens;
+    double rl_charge_peak_bytes;
+    double rl_charge_peak_reqs;
+    int32_t rl_charge_active;
+    int32_t rl_req_charge_active;
     int64_t breaker_open_until_ms;
     int32_t breaker_consecutive_failures;
     int32_t idle;
+    int32_t rl_only_idle;
+    int32_t ever_finished;
     int64_t empty_since_ms;
+    int64_t idle_next_action_ms;
     int32_t delayed;
+    int32_t stop_aborted;
     int64_t next_ready_ms;
     int64_t auth_wait_cred_version;
     ve_tls_key_queue * hnext;
@@ -169,8 +219,10 @@ struct ve_tls_producer {
     ve_tls_key_queue * idle_head;
     ve_tls_key_queue * idle_tail;
     int64_t idle_cleanup_next_ms;
+    int64_t idle_next_action_ms;
     ve_tls_key_queue * delayed_head;
     ve_tls_key_queue * delayed_tail;
+    uint64_t send_cond_seq;
     ve_tls_send_queue send_queue;
     int stop;
     int flush_requested;
@@ -206,6 +258,7 @@ struct ve_tls_producer {
     size_t inflight_bytes;
     size_t send_reserved_bytes;
     size_t scratch_bytes;
+    int32_t sender_scratch_active;
     size_t tls_bytes;
     ve_tls_log_group_builder * sealed_head;
     ve_tls_log_group_builder * sealed_tail;
@@ -214,6 +267,8 @@ struct ve_tls_producer {
     int64_t rl_last_ms;
     double rl_req_tokens;
     double rl_byte_tokens;
+    ve_tls_rl_byte_lease_node * rl_byte_leases;
+    ve_tls_rl_byte_lease_node * rl_req_leases;
     int64_t breaker_open_until_ms;
     int32_t breaker_consecutive_failures;
     int32_t breaker_half_open_inflight;
@@ -250,7 +305,6 @@ struct ve_tls_producer {
     _Atomic(ve_tls_runtime_snapshot *) runtime_snapshot;
     ve_tls_obj_pool send_task_pool;
     ve_tls_obj_pool header_buf_pool;
-    ve_tls_obj_pool compress_buf_pool;
     _Alignas(8) _Atomic(uint64_t) m_logs_enqueued_total;
     _Alignas(8) _Atomic(uint64_t) m_logs_dropped_total;
     _Alignas(8) _Atomic(uint64_t) m_bytes_enqueued_total;
@@ -296,13 +350,61 @@ void ve_tls_producer_move_send_task_to_inflight(ve_tls_producer * producer, cons
 void ve_tls_producer_release_inflight_task_bytes(ve_tls_producer * producer, const ve_tls_send_task * task);
 int ve_tls_producer_reserve_scratch_bytes(ve_tls_producer * producer, size_t bytes);
 int ve_tls_producer_reserve_wal_scratch(ve_tls_producer * producer, size_t bytes);
+#define VE_TLS_SCRATCH_WAIT_CLOSED (-2)
+#define VE_TLS_SCRATCH_WAIT_DEADLINE (-3)
+int ve_tls_producer_reserve_sender_scratch_deadline(
+    ve_tls_producer * producer,
+    size_t bytes,
+    int allow_forward_progress,
+    int64_t deadline_ms,
+    int * out_holds_token
+);
+void ve_tls_producer_release_sender_scratch(
+    ve_tls_producer * producer,
+    size_t bytes,
+    int holds_token
+);
 int ve_tls_producer_transfer_wal_body(ve_tls_producer * producer, ve_tls_send_task * task, size_t bytes);
 size_t ve_tls_compress_scratch_bound(size_t body_size);
+int ve_tls_should_skip_compress(const char * compress_type, size_t body_size);
+int ve_tls_compress_apply_payload(const char * compress_type, const unsigned char * in, size_t in_size, ve_tls_bytes * out);
+
+#if defined(VE_TLS_PB_TEST_HOOKS)
+/* Install before creating a producer and clear after its threads join. */
+extern void (*ve_tls_test_after_compress)(ve_tls_send_task * task);
+extern void (*ve_tls_test_after_rewrite_copy)(ve_tls_send_task * task, unsigned char * send_pb, size_t send_pb_size);
+extern void (*ve_tls_test_after_rewrite_compress)(ve_tls_send_task * task, unsigned char * send_pb, size_t send_pb_size, unsigned char * send_wire, size_t send_wire_size);
+extern void (*ve_tls_test_after_rewrite_wire_lock)(ve_tls_send_task * task, unsigned char * send_wire, size_t send_wire_size);
+#endif
 void ve_tls_producer_release_scratch_bytes(ve_tls_producer * producer, size_t bytes);
 int ve_tls_producer_swap_scratch_to_send_task_bytes(ve_tls_producer * producer, ve_tls_send_task * task);
 int ve_tls_latency_bucket_index(int64_t ms);
-void ve_tls_rate_limit_wait(ve_tls_producer * producer, size_t bytes);
+#define VE_TLS_RL_WAIT_DEADLINE (-2)
+int ve_tls_rate_limit_wait(ve_tls_producer * producer, size_t bytes);
+int ve_tls_rate_limit_wait_leased(ve_tls_producer * producer, size_t bytes, ve_tls_rl_byte_lease * out_lease);
+int ve_tls_rate_limit_wait_leased_deadline(
+    ve_tls_producer * producer,
+    size_t bytes,
+    int64_t deadline_ms,
+    ve_tls_rl_byte_lease * out_lease
+);
+void ve_tls_rate_limit_adjust_bytes(
+    ve_tls_producer * producer,
+    ve_tls_rl_byte_lease * lease,
+    size_t old_bytes,
+    size_t new_bytes,
+    int settle
+);
+void ve_tls_rate_limit_refund_req(
+    ve_tls_producer * producer,
+    ve_tls_rl_byte_lease * lease
+);
+void ve_tls_rate_limit_settle_req(
+    ve_tls_producer * producer,
+    ve_tls_rl_byte_lease * lease
+);
 void ve_tls_breaker_wait_open(ve_tls_producer * producer);
+int ve_tls_breaker_wait_open_deadline(ve_tls_producer * producer, int64_t deadline_ms);
 int ve_tls_breaker_try_enter_half_open(ve_tls_producer * producer);
 void ve_tls_breaker_leave_half_open(ve_tls_producer * producer, int ok);
 void ve_tls_breaker_on_final_result(ve_tls_producer * producer, int ok);
@@ -334,8 +436,9 @@ int ve_tls_persistent_heartbeat_if_due(ve_tls_persistent * persistent, int force
 
 void ve_tls_queue_free_all(ve_tls_producer * producer);
 int ve_tls_queue_push(ve_tls_producer * producer, const unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, const char * hash_key);
-int ve_tls_queue_push_owned(ve_tls_producer * producer, unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char * hash_key);
-int ve_tls_queue_push_reserved_owned(ve_tls_producer * producer, unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char * hash_key);
+int ve_tls_queue_push_wal_owned(ve_tls_producer *producer, unsigned char *data, size_t size,
+    int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char *hash_key, uint32_t crc32, ve_tls_wal_span span);
+int ve_tls_queue_push_reserved_owned(ve_tls_producer * producer, unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char * hash_key, uint32_t crc32);
 int ve_tls_queue_pop(ve_tls_producer * producer, ve_tls_log_item * out);
 void ve_tls_item_free(ve_tls_log_item * item);
 void ve_tls_send_task_free(ve_tls_send_task * t);
@@ -353,7 +456,19 @@ int ve_tls_log_payload_rewrite_time(
     unsigned char ** out_payload,
     size_t * out_size
 );
+int ve_tls_pb_rewrite_batch_time(
+    const unsigned char * body,
+    size_t body_size,
+    int64_t send_time_ms,
+    uint32_t send_time_ns,
+    int32_t has_time_ns,
+    unsigned char ** out_body,
+    size_t * out_size,
+    int32_t * out_rewritten_logs,
+    int64_t * out_max_delay_ms
+);
 int ve_tls_log_builder_append(ve_tls_log_group_builder * b, const unsigned char * logs, size_t logs_len, int32_t log_count, int64_t earliest, int64_t latest, int64_t start_id, int64_t end_id, int64_t last_time_ms, uint32_t last_time_ns, int32_t last_has_time_ns);
+int ve_tls_log_builder_append_checked(ve_tls_log_group_builder * b, const unsigned char * logs, size_t logs_len, int32_t log_count, int64_t earliest, int64_t latest, int64_t start_id, int64_t end_id, int64_t last_time_ms, uint32_t last_time_ns, int32_t last_has_time_ns, uint32_t expected_crc, int * out_source_changed);
 void ve_tls_log_builder_shrink_if_needed(ve_tls_log_group_builder * b, size_t shrink_threshold, size_t shrink_to);
 int ve_tls_producer_build_group_suffix(ve_tls_producer * producer);
 int ve_tls_builder_to_send_task(ve_tls_producer * producer, ve_tls_log_group_builder * b, ve_tls_send_task * out);
@@ -369,6 +484,9 @@ ve_tls_builder_move_result ve_tls_builder_move_to_send_task(
 int ve_tls_send_queue_init(ve_tls_send_queue * q, ve_tls_platform * platform, size_t cap, ve_tls_obj_pool * task_pool);
 int ve_tls_send_queue_push(ve_tls_send_queue * q, const ve_tls_send_task * t, int wait_ms);
 int ve_tls_send_queue_pop(ve_tls_send_queue * q, ve_tls_send_task * out, int wait_ms);
+int ve_tls_send_queue_pop_waked(ve_tls_send_queue * q, ve_tls_send_task * out, int wait_ms, uint64_t expected_wake_seq);
+void ve_tls_send_queue_handoff_done(ve_tls_send_queue * q);
+void ve_tls_send_queue_wake(ve_tls_send_queue * q);
 void ve_tls_send_queue_stop(ve_tls_send_queue * q);
 void ve_tls_send_queue_destroy(ve_tls_send_queue * q);
 int ve_tls_ingress_queue_init(ve_tls_producer * producer, size_t cap);
@@ -396,6 +514,8 @@ int ve_tls_key_queue_take_auth_retained_locked(
     ve_tls_producer * producer,
     ve_tls_send_task * out);
 void ve_tls_delayed_promote_due(ve_tls_producer * producer, int64_t now_ms);
+void ve_tls_delayed_promote_for_shutdown(ve_tls_producer * producer, int64_t now_ms);
+int ve_tls_delayed_has_shutdown_promotable_locked(const ve_tls_producer * producer);
 void ve_tls_idle_cleanup(ve_tls_producer * producer);
 const char * ve_tls_normalize_hash_key(ve_tls_producer * producer, const char * hash_key);
 ve_tls_key_queue * ve_tls_ready_pop(ve_tls_producer * producer);

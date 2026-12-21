@@ -131,7 +131,7 @@ final class ProducerIntegrationTests: XCTestCase {
 
     // MARK: - Fixtures (producer-visible construction only)
 
-    private static let producerUserAgent = "volc-tls-ios/producer/v2.0.4"
+    private static let producerUserAgent = "volc-tls-ios/producer/v2.0.5"
     private static let apiVersion = "0.3.0"
     private static let endpoint = "https://producer.stub.local"
     private static let region = "cn-beijing"

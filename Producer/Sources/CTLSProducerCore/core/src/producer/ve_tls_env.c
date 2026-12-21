@@ -280,11 +280,19 @@ static int ve_tls_producer_has_pending(ve_tls_producer * producer, int64_t now_m
         return 0;
     }
     int pending = 0;
+    int64_t p_now = producer->config.platform.time_ms
+        ? producer->config.platform.time_ms()
+        : now_ms;
     producer->config.platform.mutex_lock(producer->mutex);
     if (!producer->stop) {
         if (producer->ready_head) {
             pending = 1;
-        } else if (producer->delayed_head && producer->delayed_head->next_ready_ms <= now_ms) {
+        } else if (producer->delayed_head &&
+                   (producer->delayed_head->next_ready_ms <= p_now ||
+                    ve_tls_delayed_has_shutdown_promotable_locked(producer))) {
+            pending = 1;
+        } else if (producer->idle_head &&
+                   (producer->idle_next_action_ms == 0 || p_now >= producer->idle_next_action_ms)) {
             pending = 1;
         }
     }
@@ -326,6 +334,9 @@ static void * ve_tls_env_sender_main(void * arg) {
         g_env.platform.mutex_lock(g_env.mutex);
         while (!g_env.stop && g_env.q_count == 0) {
             ve_tls_env_tick_locked();
+            if (g_env.q_count > 0) {
+                break;
+            }
             (void)g_env.platform.cond_timedwait_ms(g_env.cond, g_env.mutex, 50);
         }
         if (g_env.stop) {

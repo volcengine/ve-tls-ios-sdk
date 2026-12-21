@@ -419,6 +419,7 @@ final class RealCoreAdapterIntegrationTests: XCTestCase {
         linger: TimeInterval = 0.05,
         persistenceMode: TLSRealCoreAdapterPersistenceMode = .disabled,
         persistentDirectory: String? = nil,
+        rewriteLogTimeToSendTime: Bool = false,
         authFailurePolicy: Int = 0
     ) throws -> TLSRealCoreAdapter {
         try TLSRealCoreAdapter(
@@ -454,6 +455,7 @@ final class RealCoreAdapterIntegrationTests: XCTestCase {
             persistentDirectory: persistentDirectory,
             maxLogAgeSeconds: 7 * 24 * 60 * 60,
             expiredLogPolicy: 0,
+            rewriteLogTimeToSendTime: rewriteLogTimeToSendTime,
             authFailurePolicy: authFailurePolicy,
             diagnosticSink: nil,
             callbackQueue: DispatchQueue(label: "com.volcengine.tls.test.callback", qos: .utility))
@@ -2851,6 +2853,245 @@ final class RealCoreAdapterIntegrationTests: XCTestCase {
             retryable: false)
 
         XCTAssertEqual(mapped, .internal("C Core rejected a validated batch size"))
+    }
+
+    func testLocalCoreIntegrityFailuresAreNotMisclassifiedAsTransport() {
+        for code in ["InvalidProtobuf", "PayloadIntegrityFailed"] {
+            let mapped = RealCoreAdapter.mapSendFailure(
+                result: 2,
+                httpCode: -1,
+                errorCode: code,
+                errorMessage: "HTTP transport failed",
+                requestID: nil,
+                transportKind: 1,
+                transportCode: 0,
+                retryable: false)
+            XCTAssertEqual(
+                mapped,
+                .internal("C Core rejected a corrupted batch payload before sending"),
+                "Expected \(code) to map to .internal, not .transport")
+        }
+
+        for code in ["WalRereadFailed", "WalRecordMismatch"] {
+            let mapped = RealCoreAdapter.mapSendFailure(
+                result: 2,
+                httpCode: -1,
+                errorCode: code,
+                errorMessage: "HTTP transport failed",
+                requestID: nil,
+                transportKind: 1,
+                transportCode: 0,
+                retryable: false)
+            XCTAssertEqual(
+                mapped,
+                .persistence("C Core WAL record verification failed"),
+                "Expected \(code) to map to .persistence, not .transport")
+        }
+    }
+
+    private static func readProtobufVarint(_ data: Data, index: inout Int) throws -> UInt64 {
+        var value: UInt64 = 0
+        var shift: UInt64 = 0
+        while shift < 64 {
+            guard index < data.count else {
+                throw NSError(domain: "ProtobufDecode", code: 1, userInfo: nil)
+            }
+            let byte = data[index]
+            index += 1
+            value |= UInt64(byte & 0x7f) << shift
+            if (byte & 0x80) == 0 {
+                return value
+            }
+            shift += 7
+        }
+        throw NSError(domain: "ProtobufDecode", code: 2, userInfo: nil)
+    }
+
+    private static func protobufBytesFields(_ data: Data, fieldNumber: UInt64) throws -> [Data] {
+        var results: [Data] = []
+        var index = 0
+        while index < data.count {
+            let tag = try readProtobufVarint(data, index: &index)
+            let wireType = tag & 7
+            let num = tag >> 3
+            switch wireType {
+            case 0:
+                _ = try readProtobufVarint(data, index: &index)
+            case 1:
+                index += 8
+            case 2:
+                let length = Int(try readProtobufVarint(data, index: &index))
+                guard length >= 0 && index + length <= data.count else {
+                    throw NSError(domain: "ProtobufDecode", code: 3, userInfo: nil)
+                }
+                let slice = data.subdata(in: index..<(index + length))
+                index += length
+                if num == fieldNumber {
+                    results.append(slice)
+                }
+            case 5:
+                index += 4
+            default:
+                throw NSError(domain: "ProtobufDecode", code: 4, userInfo: nil)
+            }
+        }
+        return results
+    }
+
+    private static func decodeProtobufLogs(_ body: Data) throws -> [(timeMs: Int64, fields: [String: String])] {
+        var decoded: [(Int64, [String: String])] = []
+        for group in try protobufBytesFields(body, fieldNumber: 1) {
+            for log in try protobufBytesFields(group, fieldNumber: 1) {
+                var index = 0
+                var timeMs: Int64?
+                var fields: [String: String] = [:]
+                while index < log.count {
+                    let tag = try readProtobufVarint(log, index: &index)
+                    let wireType = tag & 7
+                    let num = tag >> 3
+                    switch wireType {
+                    case 0:
+                        let value = try readProtobufVarint(log, index: &index)
+                        if num == 1 {
+                            timeMs = Int64(bitPattern: value)
+                        }
+                    case 2:
+                        let length = Int(try readProtobufVarint(log, index: &index))
+                        guard length >= 0 && index + length <= log.count else {
+                            throw NSError(domain: "ProtobufDecode", code: 5, userInfo: nil)
+                        }
+                        let slice = log.subdata(in: index..<(index + length))
+                        index += length
+                        if num == 2 {
+                            let keys = try protobufBytesFields(slice, fieldNumber: 1)
+                            let vals = try protobufBytesFields(slice, fieldNumber: 2)
+                            if let k = keys.first, let v = vals.first,
+                               let ks = String(data: k, encoding: .utf8),
+                               let vs = String(data: v, encoding: .utf8) {
+                                fields[ks] = vs
+                            }
+                        }
+                    case 1:
+                        index += 8
+                    case 5:
+                        index += 4
+                    default:
+                        throw NSError(domain: "ProtobufDecode", code: 6, userInfo: nil)
+                    }
+                }
+                guard let resolvedTime = timeMs else {
+                    throw NSError(domain: "ProtobufDecode", code: 7, userInfo: nil)
+                }
+                decoded.append((resolvedTime, fields))
+            }
+        }
+        return decoded
+    }
+
+    func testRewriteLogTimeToSendTimeDefaultOffPreservesOriginalTimestamp() async throws {
+        RealCoreStubURLProtocol.reset()
+        RealCoreStubURLProtocol.setResponseSequence(
+            statusCodes: [200],
+            body: Data(),
+            requestIDPrefix: "rewrite-off",
+            forPath: "/PutLogs")
+
+        var configuration = try makeConfig()
+        XCTAssertFalse(configuration.rewriteLogTimeToSendTime)
+        configuration.compression = .disabled
+        configuration.batch.maxLogCount = 1
+        configuration.batch.linger = 60
+
+        let sends = RealCoreSendResultCollector()
+        let producer = try await Producer.open(
+            configuration: configuration,
+            credentials: makeCredentials(),
+            onSendResult: { @Sendable value in sends.append(value) })
+        let yesterdayMs = Int64((Date().timeIntervalSince1970 - 86_400) * 1000)
+        let event = LogEvent(
+            timestamp: Date(timeIntervalSince1970: Double(yesterdayMs) / 1000.0),
+            contents: [
+                "event_id": .string("ios-rewrite-off"),
+                "orig_time": .string(String(yesterdayMs)),
+            ])
+        try producer.add(event, mode: .immediate)
+        try await waitForCondition(timeout: 10) { sends.values.count == 1 }
+        try await producer.close(timeout: 5)
+
+        XCTAssertEqual(sends.values.first?.status, .success)
+        let requests = requestSnapshots()
+        XCTAssertEqual(requests.count, 1)
+        let headers = try XCTUnwrap(requests.first?.headers)
+        XCTAssertEqual(headers["earliest-log-time"], String(yesterdayMs))
+        XCTAssertEqual(headers["latest-log-time"], String(yesterdayMs))
+        let body = try XCTUnwrap(requests.first?.body)
+        let logs = try Self.decodeProtobufLogs(body)
+        XCTAssertEqual(logs.count, 1)
+        XCTAssertEqual(logs[0].timeMs, yesterdayMs)
+        XCTAssertEqual(logs[0].fields["event_id"], "ios-rewrite-off")
+        XCTAssertEqual(logs[0].fields["orig_time"], String(yesterdayMs))
+    }
+
+    func testRewriteLogTimeToSendTimeEnabledRewritesSendAndRetryWithoutMutatingBusinessFields() async throws {
+        RealCoreStubURLProtocol.reset()
+        RealCoreStubURLProtocol.setResponseSequence(
+            statusCodes: [503, 200],
+            body: Data(),
+            requestIDPrefix: "rewrite-on",
+            forPath: "/PutLogs")
+
+        let testStartMs = Int64(Date().timeIntervalSince1970 * 1000) - 1_000
+        let yesterdayMs = Int64((Date().timeIntervalSince1970 - 86_400) * 1000)
+        var configuration = try makeConfig()
+        configuration.compression = .disabled
+        configuration.rewriteLogTimeToSendTime = true
+        configuration.batch.maxLogCount = 1
+        configuration.batch.linger = 60
+        configuration.retry = RetryConfiguration(
+            maxAttempts: 2,
+            totalTimeout: 5,
+            initialInterval: 0.15,
+            maxInterval: 1,
+            retryTransientHTTPResponses: true)
+
+        let sends = RealCoreSendResultCollector()
+        let producer = try await Producer.open(
+            configuration: configuration,
+            credentials: makeCredentials(),
+            onSendResult: { @Sendable value in sends.append(value) })
+        let event = LogEvent(
+            timestamp: Date(timeIntervalSince1970: Double(yesterdayMs) / 1000.0),
+            contents: [
+                "event_id": .string("ios-rewrite-on"),
+                "orig_time": .string(String(yesterdayMs)),
+            ])
+        try producer.add(event, mode: .immediate)
+        try await waitForCondition(timeout: 10) { sends.values.count == 1 }
+        try await producer.close(timeout: 5)
+
+        XCTAssertEqual(sends.values.first?.status, .success)
+        let requests = requestSnapshots()
+        XCTAssertEqual(requests.count, 2)
+
+        let t1Earliest = try XCTUnwrap(Int64(try XCTUnwrap(requests[0].headers["earliest-log-time"])))
+        let t1Latest = try XCTUnwrap(Int64(try XCTUnwrap(requests[0].headers["latest-log-time"])))
+        let t2Earliest = try XCTUnwrap(Int64(try XCTUnwrap(requests[1].headers["earliest-log-time"])))
+        let t2Latest = try XCTUnwrap(Int64(try XCTUnwrap(requests[1].headers["latest-log-time"])))
+        XCTAssertEqual(t1Earliest, t1Latest)
+        XCTAssertEqual(t2Earliest, t2Latest)
+        XCTAssertGreaterThanOrEqual(t1Earliest, testStartMs)
+        XCTAssertGreaterThan(t2Earliest, t1Earliest)
+
+        let logs1 = try Self.decodeProtobufLogs(try XCTUnwrap(requests[0].body))
+        let logs2 = try Self.decodeProtobufLogs(try XCTUnwrap(requests[1].body))
+        XCTAssertEqual(logs1.count, 1)
+        XCTAssertEqual(logs2.count, 1)
+        XCTAssertEqual(logs1[0].timeMs, t1Earliest)
+        XCTAssertEqual(logs2[0].timeMs, t2Earliest)
+        XCTAssertEqual(logs1[0].fields["event_id"], "ios-rewrite-on")
+        XCTAssertEqual(logs2[0].fields["event_id"], "ios-rewrite-on")
+        XCTAssertEqual(logs1[0].fields["orig_time"], String(yesterdayMs))
+        XCTAssertEqual(logs2[0].fields["orig_time"], String(yesterdayMs))
     }
 
     func testExpiredTokenHTTP400MapsToAuthWithoutGeneralizingAllBadRequests() {

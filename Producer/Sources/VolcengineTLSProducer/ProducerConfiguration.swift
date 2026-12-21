@@ -147,6 +147,11 @@ public struct ProducerConfiguration: Sendable {
     /// disables expiration and preserves the original event timestamp.
     public var maxLogAge: TimeInterval
     public var expiredLogPolicy: ExpiredLogPolicy
+    /// When `true`, rewrites each outgoing batch's protobuf `Log.Time` and
+    /// batch time-window headers to the client's current time before every
+    /// `PutLogs` attempt (including retries and WAL recovery) without mutating
+    /// WAL frames or business key/value fields. Default: `false`.
+    public var rewriteLogTimeToSendTime: Bool
     public var unauthorizedPolicy: UnauthorizedPolicy
 
     /// Serial utility queue used to deliver `onSendResult` handlers.
@@ -194,6 +199,7 @@ public struct ProducerConfiguration: Sendable {
         metadata: ProducerMetadata = ProducerMetadata(),
         maxLogAge: TimeInterval = 0,
         expiredLogPolicy: ExpiredLogPolicy = .rewriteTimestamp,
+        rewriteLogTimeToSendTime: Bool = false,
         unauthorizedPolicy: UnauthorizedPolicy = .retain,
         callbackQueue: DispatchQueue = DispatchQueue(
             label: "com.volcengine.tls.producer.callback",
@@ -287,6 +293,7 @@ public struct ProducerConfiguration: Sendable {
         self.metadata = metadata
         self.maxLogAge = maxLogAge
         self.expiredLogPolicy = expiredLogPolicy
+        self.rewriteLogTimeToSendTime = rewriteLogTimeToSendTime
         self.unauthorizedPolicy = unauthorizedPolicy
         self.callbackQueue = callbackQueue
         self.urlSessionConfiguration = sanitizedSessionConfiguration
@@ -498,6 +505,7 @@ internal struct ConfigurationSnapshot {
     let metadata: ProducerMetadata
     let maxLogAge: TimeInterval
     let expiredLogPolicy: ExpiredLogPolicy
+    let rewriteLogTimeToSendTime: Bool
     let unauthorizedPolicy: UnauthorizedPolicy
     let callbackQueue: DispatchQueue
     let urlSessionConfiguration: URLSessionConfiguration
@@ -522,6 +530,7 @@ internal struct ConfigurationSnapshot {
         self.metadata = configuration.metadata
         self.maxLogAge = configuration.maxLogAge
         self.expiredLogPolicy = configuration.expiredLogPolicy
+        self.rewriteLogTimeToSendTime = configuration.rewriteLogTimeToSendTime
         self.unauthorizedPolicy = configuration.unauthorizedPolicy
         self.callbackQueue = configuration.callbackQueue
         self.urlSessionConfiguration = configuration.urlSessionConfiguration

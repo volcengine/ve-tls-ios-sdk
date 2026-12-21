@@ -1,5 +1,6 @@
 #include "ve_tls_compress.h"
 #include "ve_tls_alloc.h"
+#include "producer/ve_tls_payload_alloc.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -49,7 +50,13 @@ static int ve_tls_str_ieq(const char * a, const char * b) {
     return *a == 0 && *b == 0;
 }
 
-int ve_tls_compress_apply(const char * compress_type, const unsigned char * in, size_t in_size, ve_tls_bytes * out) {
+static int ve_tls_compress_allocated(
+    const char * compress_type, const unsigned char * in, size_t in_size, ve_tls_bytes * out,
+    void * (*allocate)(size_t), void (*release)(void *)
+) {
+    /* The two wrappers keep their respective buffer ownership contracts. */
+    (void)allocate;
+    (void)release;
     if (!out) {
         return -1;
     }
@@ -82,7 +89,7 @@ int ve_tls_compress_apply(const char * compress_type, const unsigned char * in, 
             deflateEnd(&strm);
             return -1;
         }
-        unsigned char * buf = (unsigned char *)ve_tls_malloc((size_t)bound);
+        unsigned char * buf = (unsigned char *)allocate((size_t)bound);
         if (!buf) {
             deflateEnd(&strm);
             return -1;
@@ -95,7 +102,7 @@ int ve_tls_compress_apply(const char * compress_type, const unsigned char * in, 
 
         rc = deflate(&strm, Z_FINISH);
         if (rc != Z_STREAM_END) {
-            ve_tls_free(buf);
+            release(buf);
             deflateEnd(&strm);
             return -1;
         }
@@ -117,13 +124,13 @@ int ve_tls_compress_apply(const char * compress_type, const unsigned char * in, 
         if (bound <= 0) {
             return -1;
         }
-        unsigned char * buf = (unsigned char *)ve_tls_malloc((size_t)bound);
+        unsigned char * buf = (unsigned char *)allocate((size_t)bound);
         if (!buf) {
             return -1;
         }
         int n = LZ4_compress_default((const char *)in, (char *)buf, (int)in_size, bound);
         if (n <= 0) {
-            ve_tls_free(buf);
+            release(buf);
             return -1;
         }
         out->data = buf;
@@ -135,6 +142,14 @@ int ve_tls_compress_apply(const char * compress_type, const unsigned char * in, 
     }
 
     return -3;
+}
+
+int ve_tls_compress_apply(const char * compress_type, const unsigned char * in, size_t in_size, ve_tls_bytes * out) {
+    return ve_tls_compress_allocated(compress_type, in, in_size, out, ve_tls_malloc, ve_tls_free);
+}
+
+int ve_tls_compress_apply_payload(const char * compress_type, const unsigned char * in, size_t in_size, ve_tls_bytes * out) {
+    return ve_tls_compress_allocated(compress_type, in, in_size, out, ve_tls_payload_malloc, ve_tls_payload_free);
 }
 
 int ve_tls_compress_apply_to_buffer(const char * compress_type, const unsigned char * in, size_t in_size, unsigned char * out, size_t out_cap, size_t * out_size) {

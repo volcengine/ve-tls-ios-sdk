@@ -112,6 +112,6 @@ final class BridgeObjCHelpersTests: XCTestCase {
     func testRealCoreAdapterVersion() {
         // Keep the hidden C ABI behind the package-internal ObjC bridge.
         let version = TLSRealCoreAdapter.coreVersion
-        XCTAssertFalse(version.isEmpty, "C Core version must be non-empty")
+        XCTAssertEqual(version, "0.3.7", "C Core version must match vendored v0.3.7")
     }
 }

@@ -15,7 +15,8 @@ enum {
     VE_TLS_PERSISTENT_APPEND_BLOCKED = -3,
     VE_TLS_PERSISTENT_APPEND_SYNC_FAILED = -4,
     VE_TLS_PERSISTENT_FLUSH_CHECKPOINT_FAILED = -5,
-    VE_TLS_PERSISTENT_APPEND_UNSUPPORTED_VERSION = -6
+    VE_TLS_PERSISTENT_APPEND_UNSUPPORTED_VERSION = -6,
+    VE_TLS_PERSISTENT_APPEND_INTEGRITY_FAILED = -7
 };
 
 typedef enum {
@@ -156,14 +157,14 @@ enum {
     VE_TLS_PERSISTENT_RECOVER_PAUSED = 1,
     VE_TLS_PERSISTENT_RECOVER_IO_ERROR = -2
 };
+/* A checksum failure is reported with recovery_crc set and no payload. */
+typedef int (*ve_tls_persistent_recover_record_fn)(ve_tls_persistent_record * record, void * user);
+
 typedef struct {
     uint32_t segment_id;
     uint64_t offset;
     uint64_t segment_generation;
 } ve_tls_persistent_recovery_position;
-
-/* A checksum failure is reported with recovery_crc set and no payload. */
-typedef int (*ve_tls_persistent_recover_record_fn)(ve_tls_persistent_record * record, void * user);
 
 int ve_tls_persistent_recover(
     ve_tls_persistent * persistent,
@@ -181,6 +182,10 @@ int ve_tls_persistent_recover_from(
     void * user
 );
 int ve_tls_persistent_ack_range(ve_tls_persistent * persistent, int64_t start_id, int64_t end_id);
+/* One original frame only. 1 = decoded, 0 = already confirmed, negative =
+ * read or identity failure. Never repairs the file or changes the checkpoint. */
+int ve_tls_persistent_reread_record(ve_tls_persistent *persistent, const ve_tls_wal_span *span,
+    int64_t expected_id, ve_tls_persistent_record *record);
 /* Records only successful delivery ranges; gaps remain eligible for replay. */
 int ve_tls_persistent_ack_completed_range(ve_tls_persistent * persistent, int64_t start_id, int64_t end_id);
 /* Checkpoint only: never seals batches, flushes the WAL, or sends requests. */

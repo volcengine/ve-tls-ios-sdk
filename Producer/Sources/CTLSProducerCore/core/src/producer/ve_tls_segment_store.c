@@ -1,6 +1,7 @@
 #include "ve_tls_segment_store.h"
 
 #include "ve_tls_alloc.h"
+#include "ve_tls_payload_alloc.h"
 #include "ve_tls_persistent_format.h"
 
 #include <dirent.h>
@@ -156,14 +157,14 @@ static int read_record_from_current_position(
     if (limit != UINT64_MAX && (uint64_t)total_len > limit - offset) {
         return VE_TLS_SEGMENT_STORE_INVALID_RECORD;
     }
-    record = (unsigned char *)ve_tls_malloc(total_len);
+    record = (unsigned char *)ve_tls_payload_malloc(total_len);
     if (!record) {
         return -1;
     }
     memcpy(record, header, sizeof(header));
     if (total_len > sizeof(header) &&
         read_full(platform, file, record + sizeof(header), total_len - sizeof(header)) != 0) {
-        ve_tls_free(record);
+        ve_tls_payload_free(record);
         return VE_TLS_SEGMENT_STORE_IO_ERROR;
     }
     *out_record = record;
@@ -508,7 +509,7 @@ int ve_tls_segment_store_read(ve_tls_segment_store * store, uint32_t segment_id,
 }
 
 void ve_tls_segment_store_read_free(unsigned char * record) {
-    ve_tls_free(record);
+    ve_tls_payload_free(record);
 }
 
 int ve_tls_segment_store_reader_open(ve_tls_segment_store * store, uint32_t segment_id, uint64_t segment_size, ve_tls_segment_reader * reader) {

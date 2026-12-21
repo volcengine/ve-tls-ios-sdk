@@ -10,7 +10,7 @@ void ve_tls_queue_free_all(ve_tls_producer * producer) {
     }
     for (size_t i = 0; i < producer->queue_cap; i++) {
         ve_tls_free(producer->queue[i].hash_key);
-        ve_tls_free(producer->queue[i].data);
+        ve_tls_payload_free(producer->queue[i].data);
         producer->queue[i].hash_key = NULL;
         producer->queue[i].data = NULL;
         producer->queue[i].size = 0;
@@ -57,7 +57,7 @@ static int ve_tls_queue_ensure(ve_tls_producer * producer) {
     return 0;
 }
 
-static int ve_tls_queue_push_owned_internal(ve_tls_producer * producer, unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char * hash_key, int count_bytes) {
+static int ve_tls_queue_push_owned_internal(ve_tls_producer * producer, unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char * hash_key, uint32_t crc32, int count_bytes) {
     if (!producer || !data || size == 0) {
         return -1;
     }
@@ -65,7 +65,7 @@ static int ve_tls_queue_push_owned_internal(ve_tls_producer * producer, unsigned
     if (ve_tls_queue_ensure(producer) != 0) {
         return -1;
     }
-    ve_tls_log_item item;
+    ve_tls_log_item item = {0};
     item.id = id;
     item.time_ms = time_ms;
     item.time_ns = time_ns;
@@ -73,6 +73,7 @@ static int ve_tls_queue_push_owned_internal(ve_tls_producer * producer, unsigned
     item.hash_key = hash_key;
     item.data = data;
     item.size = size;
+    item.raw_body_crc32 = crc32;
     producer->queue[producer->queue_tail] = item;
     producer->queue_tail = (producer->queue_tail + 1) % producer->queue_cap;
     producer->queue_count++;
@@ -82,31 +83,36 @@ static int ve_tls_queue_push_owned_internal(ve_tls_producer * producer, unsigned
     return 0;
 }
 
-int ve_tls_queue_push_owned(ve_tls_producer * producer, unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char * hash_key) {
-    return ve_tls_queue_push_owned_internal(producer, data, size, id, time_ms, time_ns, has_time_ns, hash_key, 1);
+int ve_tls_queue_push_wal_owned(ve_tls_producer *producer, unsigned char *data, size_t size,
+    int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char *hash_key, uint32_t crc32, ve_tls_wal_span span) {
+    if (ve_tls_queue_push_owned_internal(producer, data, size, id, time_ms, time_ns, has_time_ns, hash_key, crc32, 1) != 0) return -1;
+    size_t last = producer->queue_tail ? producer->queue_tail - 1 : producer->queue_cap - 1;
+    producer->queue[last].wal_span = span;
+    return 0;
 }
 
-int ve_tls_queue_push_reserved_owned(ve_tls_producer * producer, unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char * hash_key) {
-    return ve_tls_queue_push_owned_internal(producer, data, size, id, time_ms, time_ns, has_time_ns, hash_key, 0);
+int ve_tls_queue_push_reserved_owned(ve_tls_producer * producer, unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, char * hash_key, uint32_t crc32) {
+    return ve_tls_queue_push_owned_internal(producer, data, size, id, time_ms, time_ns, has_time_ns, hash_key, crc32, 0);
 }
 
 int ve_tls_queue_push(ve_tls_producer * producer, const unsigned char * data, size_t size, int64_t id, int64_t time_ms, uint32_t time_ns, int32_t has_time_ns, const char * hash_key) {
     if (!producer || !data || size == 0) return -1;
-    unsigned char * copy = (unsigned char *)ve_tls_malloc(size);
+    unsigned char * copy = (unsigned char *)ve_tls_payload_malloc(size);
     if (!copy) {
         return -1;
     }
+    uint32_t crc32 = ve_tls_wal_crc32(data, size);
     memcpy(copy, data, size);
     char * hk = NULL;
     if (hash_key && hash_key[0] != 0) {
         hk = ve_tls_strdup(hash_key);
         if (!hk) {
-            ve_tls_free(copy);
+            ve_tls_payload_free(copy);
             return -1;
         }
     }
-    if (ve_tls_queue_push_owned(producer, copy, size, id, time_ms, time_ns, has_time_ns, hk) != 0) {
-        ve_tls_free(copy);
+    if (ve_tls_queue_push_owned_internal(producer, copy, size, id, time_ms, time_ns, has_time_ns, hk, crc32, 1) != 0) {
+        ve_tls_payload_free(copy);
         ve_tls_free(hk);
         return -1;
     }
@@ -137,7 +143,7 @@ void ve_tls_item_free(ve_tls_log_item * item) {
         return;
     }
     ve_tls_free(item->hash_key);
-    ve_tls_free(item->data);
+    ve_tls_payload_free(item->data);
     item->hash_key = NULL;
     item->data = NULL;
     item->size = 0;
@@ -162,20 +168,8 @@ void ve_tls_send_task_free(ve_tls_send_task * t) {
     t->scratch_owner = NULL;
 
     ve_tls_free(t->hash_key);
-    if (t->precompressed) {
-        if (t->precompressed_pool) {
-            ve_tls_obj_pool_put(t->precompressed_pool, t->precompressed);
-        } else {
-            ve_tls_free(t->precompressed);
-        }
-    }
-    if (t->body) {
-        if (t->body_pool) {
-            ve_tls_obj_pool_put(t->body_pool, t->body);
-        } else {
-            ve_tls_free(t->body);
-        }
-    }
+    ve_tls_payload_free(t->precompressed);
+    ve_tls_payload_free(t->body);
     /* 真实内存均已归还后，最后释放 scratch 预算并广播。 */
     if (held > 0 && owner) {
         ve_tls_producer_release_scratch_bytes(owner, held);
@@ -284,13 +278,34 @@ int ve_tls_send_queue_push(ve_tls_send_queue * q, const ve_tls_send_task * t, in
     return 0;
 }
 
-int ve_tls_send_queue_pop(ve_tls_send_queue * q, ve_tls_send_task * out, int wait_ms) {
+void ve_tls_send_queue_wake(ve_tls_send_queue * q) {
+    if (!q || !q->platform || !q->mutex || !q->not_empty) {
+        return;
+    }
+    q->platform->mutex_lock(q->mutex);
+    atomic_fetch_add_explicit(&q->wake_seq, 1, memory_order_release);
+    q->platform->cond_broadcast(q->not_empty);
+    q->platform->mutex_unlock(q->mutex);
+}
+
+static int ve_tls_send_queue_pop_internal(
+    ve_tls_send_queue * q,
+    ve_tls_send_task * out,
+    int wait_ms,
+    int use_wake_seq,
+    uint64_t expected_wake_seq
+) {
     if (!q || !q->platform || !q->mutex || !q->not_full || !q->not_empty || !out) {
         return -1;
     }
     int64_t start = q->platform->time_ms ? q->platform->time_ms() : 0;
     q->platform->mutex_lock(q->mutex);
     while (!q->stop && q->count == 0) {
+        if (use_wake_seq &&
+            atomic_load_explicit(&q->wake_seq, memory_order_acquire) != expected_wake_seq) {
+            q->platform->mutex_unlock(q->mutex);
+            return -2;
+        }
         if (wait_ms == 0) {
             q->platform->mutex_unlock(q->mutex);
             return -1;
@@ -327,9 +342,34 @@ int ve_tls_send_queue_pop(ve_tls_send_queue * q, ve_tls_send_task * out, int wai
     ve_tls_send_queue_task_recycle(q, task);
     q->head = (q->head + 1) % q->cap;
     q->count--;
+    q->in_transit++;
     q->platform->cond_signal(q->not_full);
     q->platform->mutex_unlock(q->mutex);
     return 0;
+}
+
+void ve_tls_send_queue_handoff_done(ve_tls_send_queue * q) {
+    if (!q || !q->platform || !q->mutex) {
+        return;
+    }
+    q->platform->mutex_lock(q->mutex);
+    if (q->in_transit > 0) {
+        q->in_transit--;
+    }
+    q->platform->mutex_unlock(q->mutex);
+}
+
+int ve_tls_send_queue_pop(ve_tls_send_queue * q, ve_tls_send_task * out, int wait_ms) {
+    return ve_tls_send_queue_pop_internal(q, out, wait_ms, 0, 0);
+}
+
+int ve_tls_send_queue_pop_waked(
+    ve_tls_send_queue * q,
+    ve_tls_send_task * out,
+    int wait_ms,
+    uint64_t expected_wake_seq
+) {
+    return ve_tls_send_queue_pop_internal(q, out, wait_ms, wait_ms != 0, expected_wake_seq);
 }
 
 void ve_tls_send_queue_destroy(ve_tls_send_queue * q) {
@@ -577,6 +617,10 @@ static void ve_tls_idle_remove(ve_tls_producer * producer, ve_tls_key_queue * q)
     q->inext = NULL;
     q->idle = 0;
     q->empty_since_ms = 0;
+    q->idle_next_action_ms = 0;
+    if (!producer->idle_head) {
+        producer->idle_next_action_ms = 0;
+    }
 }
 
 static void ve_tls_delayed_remove(ve_tls_producer * producer, ve_tls_key_queue * q) {
@@ -654,13 +698,178 @@ void ve_tls_delayed_promote_due(ve_tls_producer * producer, int64_t now_ms) {
     }
 }
 
-static void ve_tls_idle_add(ve_tls_producer * producer, ve_tls_key_queue * q, int64_t now_ms) {
-    if (!producer || !q || q->idle || q->count != 0 || q->inflight ||
+static int ve_tls_key_queue_head_is_retained_retry_locked(
+    const ve_tls_producer * producer,
+    const ve_tls_key_queue * q
+) {
+    if (!producer || !q || q->count == 0 || !q->q) {
+        return 0;
+    }
+    const ve_tls_send_task * head = &q->q[q->head];
+    if (!producer->persistent && head->memory_retry_retained) {
+        return 1;
+    }
+    if (producer->persistent && head->persistent_retry_cycle > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+int ve_tls_delayed_has_shutdown_promotable_locked(const ve_tls_producer * producer) {
+    if (!producer || !producer->delayed_head) {
+        return 0;
+    }
+    if (producer->stop) {
+        return 1;
+    }
+    if (!producer->closing) {
+        return 0;
+    }
+    for (ve_tls_key_queue * q = producer->delayed_head; q; q = q->dnext) {
+        if (ve_tls_key_queue_head_is_retained_retry_locked(producer, q)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void ve_tls_delayed_promote_for_shutdown(ve_tls_producer * producer, int64_t now_ms) {
+    if (!producer) {
+        return;
+    }
+    if (!producer->closing && !producer->stop) {
+        ve_tls_delayed_promote_due(producer, now_ms);
+        return;
+    }
+    ve_tls_key_queue * q = producer->delayed_head;
+    while (q) {
+        ve_tls_key_queue * next = q->dnext;
+        int due = (q->next_ready_ms <= now_ms);
+        int retained = ve_tls_key_queue_head_is_retained_retry_locked(producer, q);
+        if (due || producer->stop || (producer->closing && retained)) {
+            if (producer->stop && !due) {
+                q->stop_aborted = 1;
+            }
+            ve_tls_delayed_remove(producer, q);
+            if (!q->inflight && q->count > 0) {
+                ve_tls_ready_add(producer, q);
+            }
+        }
+        q = next;
+    }
+}
+
+static int64_t ve_tls_key_queue_rate_limit_full_ms(
+    const ve_tls_producer * producer,
+    const ve_tls_key_queue * q
+) {
+    if (!producer || !q || q->rl_last_ms <= 0) {
+        return 0;
+    }
+    int32_t rps = producer->config.key_rate_limit_rps;
+    int32_t bps = producer->config.key_rate_limit_bps;
+    int64_t full_ms = 0;
+    if (rps > 0 && q->rl_req_tokens < (double)rps - 1e-9) {
+        double exact = (((double)rps - q->rl_req_tokens) * 1000.0) / (double)rps;
+        int64_t delta = (int64_t)exact;
+        if ((double)delta < exact) {
+            delta++;
+        }
+        int64_t t = (q->rl_last_ms > INT64_MAX - delta) ? INT64_MAX : (q->rl_last_ms + delta);
+        if (t > full_ms) {
+            full_ms = t;
+        }
+    }
+    if (bps > 0 && q->rl_byte_tokens < (double)bps - 1e-9) {
+        double exact = (((double)bps - q->rl_byte_tokens) * 1000.0) / (double)bps;
+        int64_t delta = (int64_t)exact;
+        if ((double)delta < exact) {
+            delta++;
+        }
+        int64_t t = (q->rl_last_ms > INT64_MAX - delta) ? INT64_MAX : (q->rl_last_ms + delta);
+        if (t > full_ms) {
+            full_ms = t;
+        }
+    }
+    return full_ms;
+}
+
+static int ve_tls_key_queue_has_unrecovered_rate_limit(
+    const ve_tls_producer * producer,
+    const ve_tls_key_queue * q,
+    int64_t now_ms
+) {
+    if (!producer || !q || q->rl_last_ms <= 0) {
+        return 0;
+    }
+    int32_t rps = producer->config.key_rate_limit_rps;
+    int32_t bps = producer->config.key_rate_limit_bps;
+    if (rps <= 0 && bps <= 0) {
+        return 0;
+    }
+    double dt = (now_ms > q->rl_last_ms)
+        ? ((double)(now_ms - q->rl_last_ms) / 1000.0)
+        : 0.0;
+    if (rps > 0) {
+        double refilled_req = q->rl_req_tokens + dt * (double)rps;
+        if (refilled_req < (double)rps - 1e-9) {
+            return 1;
+        }
+    }
+    if (bps > 0) {
+        double refilled_bytes = q->rl_byte_tokens + dt * (double)bps;
+        if (refilled_bytes < (double)bps - 1e-9) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void ve_tls_key_queue_release_empty_buffers(ve_tls_key_queue * q) {
+    if (!q || q->count != 0 || q->inflight || q->reserved_pending > 0 ||
         (q->builder && q->builder->log_count > 0)) {
         return;
     }
+    if (q->q) {
+        ve_tls_free(q->q);
+        q->q = NULL;
+        q->cap = 0;
+        q->head = 0;
+        q->tail = 0;
+    }
+    if (q->builder) {
+        ve_tls_log_builder_free(q->builder);
+        q->builder = NULL;
+    }
+}
+
+static void ve_tls_idle_add(ve_tls_producer * producer, ve_tls_key_queue * q, int64_t now_ms, int rl_only) {
+    if (!producer || !q || q->idle || q->count != 0 || q->inflight ||
+        q->reserved_pending > 0 || (q->builder && q->builder->log_count > 0)) {
+        return;
+    }
+    int64_t action_ms = 0;
+    if (rl_only) {
+        if (!q->rl_only_idle) {
+            q->rl_only_idle = 1;
+            if (producer->key_queue_count > 0) {
+                producer->key_queue_count--;
+            }
+        }
+        ve_tls_key_queue_release_empty_buffers(q);
+        action_ms = ve_tls_key_queue_rate_limit_full_ms(producer, q);
+        if (action_ms <= now_ms) {
+            action_ms = (now_ms < INT64_MAX) ? (now_ms + 1) : INT64_MAX;
+        }
+    } else {
+        int32_t ttl = producer->config.key_queue_idle_ttl_ms;
+        if (ttl > 0) {
+            action_ms = (now_ms > INT64_MAX - (int64_t)ttl) ? INT64_MAX : (now_ms + (int64_t)ttl);
+        }
+    }
     q->idle = 1;
     q->empty_since_ms = now_ms;
+    q->idle_next_action_ms = action_ms;
     q->iprev = producer->idle_tail;
     q->inext = NULL;
     if (producer->idle_tail) {
@@ -669,28 +878,84 @@ static void ve_tls_idle_add(ve_tls_producer * producer, ve_tls_key_queue * q, in
         producer->idle_head = q;
     }
     producer->idle_tail = q;
+    if (action_ms > 0 && (producer->idle_next_action_ms == 0 || action_ms < producer->idle_next_action_ms)) {
+        producer->idle_next_action_ms = action_ms;
+    }
 }
 
 void ve_tls_idle_cleanup(ve_tls_producer * producer) {
     if (!producer) {
         return;
     }
-    int32_t ttl = producer->config.key_queue_idle_ttl_ms;
-    if (ttl <= 0) {
+    if (!producer->idle_head) {
+        producer->idle_next_action_ms = 0;
         return;
     }
+    int32_t ttl = producer->config.key_queue_idle_ttl_ms;
     int64_t now = producer->config.platform.time_ms ? producer->config.platform.time_ms() : 0;
+    if (producer->idle_next_action_ms > 0 && now < producer->idle_next_action_ms) {
+        return;
+    }
+    int64_t next_min = 0;
     ve_tls_key_queue * q = producer->idle_head;
     while (q) {
         ve_tls_key_queue * next = q->inext;
-        if (q->idle && q->count == 0 && !q->inflight &&
-            (!q->builder || q->builder->log_count == 0) &&
-            now - q->empty_since_ms >= ttl) {
-            ve_tls_idle_remove(producer, q);
-            ve_tls_key_queue_remove_and_free(producer, q);
+        if (q->idle && q->count == 0 && !q->inflight && q->reserved_pending == 0 &&
+            (!q->builder || q->builder->log_count == 0)) {
+            if (!q->rl_only_idle) {
+                int ttl_expired = (ttl <= 0) || (now - q->empty_since_ms >= ttl);
+                if (ttl_expired) {
+                    if (ve_tls_key_queue_has_unrecovered_rate_limit(producer, q, now)) {
+                        /* Release the active slot once TTL expires, while keeping
+                         * a minimal tombstone until per-key rate-limit debt refills. */
+                        q->rl_only_idle = 1;
+                        if (producer->key_queue_count > 0) {
+                            producer->key_queue_count--;
+                        }
+                        ve_tls_key_queue_release_empty_buffers(q);
+                        int64_t action_ms = ve_tls_key_queue_rate_limit_full_ms(producer, q);
+                        if (action_ms <= now) {
+                            action_ms = (now < INT64_MAX) ? (now + 1) : INT64_MAX;
+                        }
+                        q->idle_next_action_ms = action_ms;
+                        if (next_min == 0 || action_ms < next_min) {
+                            next_min = action_ms;
+                        }
+                    } else {
+                        ve_tls_idle_remove(producer, q);
+                        ve_tls_key_queue_remove_and_free(producer, q);
+                    }
+                } else {
+                    int64_t action_ms = q->idle_next_action_ms;
+                    if (action_ms == 0 && ttl > 0) {
+                        action_ms = (q->empty_since_ms > INT64_MAX - (int64_t)ttl)
+                            ? INT64_MAX
+                            : (q->empty_since_ms + (int64_t)ttl);
+                        q->idle_next_action_ms = action_ms;
+                    }
+                    if (action_ms > 0 && (next_min == 0 || action_ms < next_min)) {
+                        next_min = action_ms;
+                    }
+                }
+            } else {
+                if (!ve_tls_key_queue_has_unrecovered_rate_limit(producer, q, now)) {
+                    ve_tls_idle_remove(producer, q);
+                    ve_tls_key_queue_remove_and_free(producer, q);
+                } else {
+                    int64_t action_ms = ve_tls_key_queue_rate_limit_full_ms(producer, q);
+                    if (action_ms <= now) {
+                        action_ms = (now < INT64_MAX) ? (now + 1) : INT64_MAX;
+                    }
+                    q->idle_next_action_ms = action_ms;
+                    if (next_min == 0 || action_ms < next_min) {
+                        next_min = action_ms;
+                    }
+                }
+            }
         }
         q = next;
     }
+    producer->idle_next_action_ms = producer->idle_head ? next_min : 0;
 }
 
 ve_tls_key_queue * ve_tls_ready_pop(ve_tls_producer * producer) {
@@ -715,10 +980,25 @@ ve_tls_key_queue * ve_tls_key_queue_get_or_create(ve_tls_producer * producer, co
     if (!producer || !producer->key_buckets || producer->key_bucket_count == 0) {
         return NULL;
     }
+    /* O(1) gated by idle_next_action_ms: skips scanning until the earliest idle
+     * queue reaches its TTL or rate-limit refill deadline. */
+    if (producer->idle_head) {
+        ve_tls_idle_cleanup(producer);
+    }
     uint32_t h = ve_tls_hash32_fnv1a(norm_key);
     size_t idx = (size_t)(h % (uint32_t)producer->key_bucket_count);
     for (ve_tls_key_queue * p = producer->key_buckets[idx]; p; p = p->hnext) {
         if (p->hash == h && strcmp(p->key, norm_key) == 0) {
+            if (p->rl_only_idle) {
+                if (producer->config.key_queue_max_active > 0 &&
+                    producer->key_queue_count >= (size_t)producer->config.key_queue_max_active) {
+                    return NULL;
+                }
+                ve_tls_idle_remove(producer, p);
+                p->rl_only_idle = 0;
+                producer->key_queue_count++;
+                return p;
+            }
             ve_tls_idle_remove(producer, p);
             return p;
         }
@@ -746,6 +1026,7 @@ static void ve_tls_key_queue_remove_and_free(ve_tls_producer * producer, ve_tls_
     if (!producer || !q || !producer->key_buckets || producer->key_bucket_count == 0) {
         return;
     }
+    int was_rl_only_idle = q->rl_only_idle;
     ve_tls_ready_remove(producer, q);
     ve_tls_idle_remove(producer, q);
     ve_tls_delayed_remove(producer, q);
@@ -775,7 +1056,7 @@ static void ve_tls_key_queue_remove_and_free(ve_tls_producer * producer, ve_tls_
     q->builder = NULL;
     ve_tls_free(q->key);
     ve_tls_free(q);
-    if (producer->key_queue_count > 0) {
+    if (!was_rl_only_idle && producer->key_queue_count > 0) {
         producer->key_queue_count--;
     }
 }
@@ -785,11 +1066,28 @@ int ve_tls_key_queue_push_task(ve_tls_producer * producer, const char * norm_key
     if (!q) {
         return -1;
     }
+    if (q->reserved_pending > 0) {
+        q->reserved_pending--;
+    }
     if (ve_tls_key_queue_ensure(q) != 0) {
+        if (q->count == 0 && !q->inflight && !q->ready && !q->delayed &&
+            q->reserved_pending == 0 && (!q->builder || q->builder->log_count == 0)) {
+            int64_t now = producer->config.platform.time_ms ? producer->config.platform.time_ms() : 0;
+            if (ve_tls_key_queue_has_unrecovered_rate_limit(producer, q, now)) {
+                int rl_only = (producer->config.key_queue_idle_ttl_ms <= 0 || !q->ever_finished);
+                ve_tls_idle_add(producer, q, now, rl_only);
+            } else if (q->ever_finished && producer->config.key_queue_idle_ttl_ms > 0) {
+                ve_tls_idle_add(producer, q, now, 0);
+            } else {
+                ve_tls_idle_remove(producer, q);
+                ve_tls_key_queue_remove_and_free(producer, q);
+            }
+        }
         return -1;
     }
     int was_empty = (q->count == 0);
     q->q[q->tail] = *t;
+    q->q[q->tail].key_slot_reserved = 0;
     q->tail = (q->tail + 1) % q->cap;
     q->count++;
     if (was_empty && !q->inflight) {
@@ -800,7 +1098,11 @@ int ve_tls_key_queue_push_task(ve_tls_producer * producer, const char * norm_key
 
 int ve_tls_key_queue_reserve(ve_tls_producer * producer, const char * norm_key) {
     ve_tls_key_queue * q = ve_tls_key_queue_get_or_create(producer, norm_key);
-    return q ? 0 : -1;
+    if (!q) {
+        return -1;
+    }
+    q->reserved_pending++;
+    return 0;
 }
 
 void ve_tls_key_queue_unreserve(ve_tls_producer * producer, const char * norm_key) {
@@ -814,9 +1116,21 @@ void ve_tls_key_queue_unreserve(ve_tls_producer * producer, const char * norm_ke
     size_t idx = (size_t)(h % (uint32_t)producer->key_bucket_count);
     for (ve_tls_key_queue * p = producer->key_buckets[idx]; p; p = p->hnext) {
         if (p->hash == h && strcmp(p->key, norm_key) == 0) {
-            if (p->count == 0 && !p->inflight && !p->ready && !p->delayed && !p->builder) {
-                ve_tls_idle_remove(producer, p);
-                ve_tls_key_queue_remove_and_free(producer, p);
+            if (p->reserved_pending > 0) {
+                p->reserved_pending--;
+            }
+            if (p->count == 0 && !p->inflight && !p->ready && !p->delayed &&
+                p->reserved_pending == 0 && (!p->builder || p->builder->log_count == 0)) {
+                int64_t now = producer->config.platform.time_ms ? producer->config.platform.time_ms() : 0;
+                if (ve_tls_key_queue_has_unrecovered_rate_limit(producer, p, now)) {
+                    int rl_only = (producer->config.key_queue_idle_ttl_ms <= 0 || !p->ever_finished);
+                    ve_tls_idle_add(producer, p, now, rl_only);
+                } else if (p->ever_finished && producer->config.key_queue_idle_ttl_ms > 0) {
+                    ve_tls_idle_add(producer, p, now, 0);
+                } else {
+                    ve_tls_idle_remove(producer, p);
+                    ve_tls_key_queue_remove_and_free(producer, p);
+                }
             }
             return;
         }
@@ -859,6 +1173,8 @@ int ve_tls_key_queue_retain_auth_task_locked(
         return -1;
     }
     q->inflight = 0;
+    q->rl_charge_active = 0;
+    q->rl_req_charge_active = 0;
     q->auth_wait_cred_version = failed_cred_version;
     if (__atomic_load_n(&producer->static_cred_version, __ATOMIC_ACQUIRE) !=
         failed_cred_version) {
@@ -921,6 +1237,9 @@ void ve_tls_key_queue_finish(ve_tls_producer * producer, ve_tls_key_queue * q) {
         return;
     }
     q->inflight = 0;
+    q->rl_charge_active = 0;
+    q->rl_req_charge_active = 0;
+    q->ever_finished = 1;
     if (q->auth_wait_cred_version > 0) {
         int64_t current_version = __atomic_load_n(
             &producer->static_cred_version, __ATOMIC_ACQUIRE);
@@ -932,9 +1251,12 @@ void ve_tls_key_queue_finish(ve_tls_producer * producer, ve_tls_key_queue * q) {
     }
     if (q->count > 0) {
         int64_t now = producer->config.platform.time_ms ? producer->config.platform.time_ms() : 0;
-        if (producer->config.key_breaker_fail_threshold > 0 && q->breaker_open_until_ms > now) {
+        if (!producer->stop && producer->config.key_breaker_fail_threshold > 0 && q->breaker_open_until_ms > now) {
             ve_tls_delayed_add_sorted(producer, q, q->breaker_open_until_ms);
         } else {
+            if (producer->stop && producer->config.key_breaker_fail_threshold > 0 && q->breaker_open_until_ms > now) {
+                q->stop_aborted = 1;
+            }
             ve_tls_ready_add(producer, q);
         }
         producer->config.platform.cond_broadcast(producer->send_cond);
@@ -950,9 +1272,18 @@ void ve_tls_key_queue_finish(ve_tls_producer * producer, ve_tls_key_queue * q) {
         producer->config.platform.cond_broadcast(producer->send_cond);
         return;
     }
+    if (q->reserved_pending > 0) {
+        producer->config.platform.cond_broadcast(producer->send_cond);
+        return;
+    }
+    int64_t now = producer->config.platform.time_ms ? producer->config.platform.time_ms() : 0;
     int32_t ttl = producer->config.key_queue_idle_ttl_ms;
     if (ttl > 0) {
-        ve_tls_idle_add(producer, q, producer->config.platform.time_ms ? producer->config.platform.time_ms() : 0);
+        ve_tls_idle_add(producer, q, now, 0);
+    } else if (ve_tls_key_queue_has_unrecovered_rate_limit(producer, q, now)) {
+        /* TTL=0: release the active key_queue_max_active slot immediately while
+         * retaining a minimal tombstone until per-key rate-limit debt refills. */
+        ve_tls_idle_add(producer, q, now, 1);
     } else {
         ve_tls_key_queue_remove_and_free(producer, q);
     }
@@ -990,6 +1321,7 @@ void ve_tls_key_map_free_all(ve_tls_producer * producer) {
     producer->ready_tail = NULL;
     producer->idle_head = NULL;
     producer->idle_tail = NULL;
+    producer->idle_next_action_ms = 0;
     producer->delayed_head = NULL;
     producer->delayed_tail = NULL;
 }

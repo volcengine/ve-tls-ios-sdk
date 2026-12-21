@@ -1,9 +1,9 @@
-#include "ve_tls_alloc.h"
+#include "ve_tls_alloc_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(VE_TLS_ENABLE_PTHREAD)
+#if defined(VE_TLS_ENABLE_PTHREAD) || defined(VE_TLS_PAYLOAD_HAVE_MMAP)
 #include <pthread.h>
 #endif
 
@@ -25,7 +25,7 @@ static ve_tls_alloc_hooks g_hooks = {
     ve_tls_default_strdup,
     NULL,
 };
-#if defined(VE_TLS_ENABLE_PTHREAD)
+#if defined(VE_TLS_ENABLE_PTHREAD) || defined(VE_TLS_PAYLOAD_HAVE_MMAP)
 static pthread_mutex_t g_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
@@ -141,7 +141,7 @@ static void ve_tls_alloc_assign_defaults(void) {
 }
 
 void ve_tls_alloc_set_hooks(const ve_tls_alloc_hooks * hooks) {
-#if defined(VE_TLS_ENABLE_PTHREAD)
+#if defined(VE_TLS_ENABLE_PTHREAD) || defined(VE_TLS_PAYLOAD_HAVE_MMAP)
     pthread_mutex_lock(&g_alloc_mu);
 #endif
     if (!hooks) {
@@ -151,7 +151,7 @@ void ve_tls_alloc_set_hooks(const ve_tls_alloc_hooks * hooks) {
         g_hooks = *hooks;
         ve_tls_alloc_assign_defaults();
     }
-#if defined(VE_TLS_ENABLE_PTHREAD)
+#if defined(VE_TLS_ENABLE_PTHREAD) || defined(VE_TLS_PAYLOAD_HAVE_MMAP)
     pthread_mutex_unlock(&g_alloc_mu);
 #endif
 }
@@ -160,13 +160,34 @@ void ve_tls_alloc_get_hooks(ve_tls_alloc_hooks * out_hooks) {
     if (!out_hooks) {
         return;
     }
-#if defined(VE_TLS_ENABLE_PTHREAD)
+#if defined(VE_TLS_ENABLE_PTHREAD) || defined(VE_TLS_PAYLOAD_HAVE_MMAP)
     pthread_mutex_lock(&g_alloc_mu);
     *out_hooks = g_hooks;
     pthread_mutex_unlock(&g_alloc_mu);
 #else
     *out_hooks = g_hooks;
 #endif
+}
+
+int ve_tls_alloc_payload_snapshot(ve_tls_alloc_hooks * hooks) {
+    ve_tls_alloc_get_hooks(hooks);
+#if defined(VE_TLS_ENABLE_ALLOC_FAULT_INJECT)
+    if (g_fault_tag) return 0;
+#endif
+    return hooks->malloc_fn == ve_tls_default_malloc &&
+        hooks->calloc_fn == ve_tls_default_calloc &&
+        hooks->realloc_fn == ve_tls_default_realloc &&
+        hooks->free_fn == ve_tls_default_free &&
+        hooks->strdup_fn == ve_tls_default_strdup &&
+        hooks->user_data == NULL;
+}
+
+void * ve_tls_alloc_payload_heap(const ve_tls_alloc_hooks * hooks, size_t size, int resize) {
+    if (ve_tls_alloc_fault_should_fail()) return NULL;
+    if (resize && (hooks->realloc_fn != ve_tls_default_realloc || hooks->malloc_fn == ve_tls_default_malloc)) {
+        return hooks->realloc_fn(NULL, size, hooks->user_data);
+    }
+    return hooks->malloc_fn(size, hooks->user_data);
 }
 
 void * ve_tls_malloc(size_t n) {

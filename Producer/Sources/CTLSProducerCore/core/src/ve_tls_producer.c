@@ -77,6 +77,8 @@ static void ve_tls_log_builder_reset_reusable(ve_tls_log_group_builder * builder
         return;
     }
     builder->logs_len = 0;
+    builder->logs_crc = UINT32_MAX;
+    builder->integrity_failed = 0;
     builder->log_count = 0;
     builder->earliest = 0;
     builder->latest = 0;
@@ -321,7 +323,9 @@ static int ve_tls_config_is_valid_for_create(const ve_tls_config * cfg, const ch
         (cfg->bound_request_timeout_to_retry_budget != 0 &&
          cfg->bound_request_timeout_to_retry_budget != 1) ||
         (cfg->retry_transient_http_errors != 0 &&
-         cfg->retry_transient_http_errors != 1)) {
+         cfg->retry_transient_http_errors != 1) ||
+        (cfg->rewrite_log_time_on_send != 0 &&
+         cfg->rewrite_log_time_on_send != 1)) {
         return 0;
     }
     if (cfg->buffer_full_policy == VE_TLS_BUFFER_FULL_BLOCK) {
@@ -415,6 +419,11 @@ static ve_tls_result ve_tls_map_persistent_append_error(
         ve_tls_metrics_emit(producer, "log_dropped", 1, (int64_t)dropped_bytes);
         return VE_TLS_TIMEOUT;
     }
+    if (prc == VE_TLS_PERSISTENT_APPEND_INTEGRITY_FAILED) {
+        ve_tls_metrics_emit(producer, "pb_batch_crc_mismatch", log_id, log_id);
+        ve_tls_metrics_emit(producer, "persistent_append_integrity_failed", 1, (int64_t)dropped_bytes);
+        return VE_TLS_PERSISTENT_ERROR;
+    }
     if (prc == VE_TLS_PERSISTENT_APPEND_SYNC_FAILED) {
         ve_tls_metrics_emit(producer, "persistent_sync_failed", log_id, (int64_t)dropped_bytes);
         return VE_TLS_PERSISTENT_ERROR;
@@ -468,6 +477,11 @@ typedef struct {
     uint64_t dropped_records;
     uint64_t dropped_bytes;
 } ve_tls_wal_append;
+
+static ve_tls_wal_span ve_tls_wal_append_span(const ve_tls_wal_append *append) {
+    return (ve_tls_wal_span){append->ref.segment_id, append->ref.size,
+                             append->ref.offset, append->segment_generation};
+}
 
 static void ve_tls_wal_append_finish_locked(ve_tls_producer * producer, const ve_tls_wal_append * append,
     int deferred);
@@ -581,7 +595,8 @@ static ve_tls_result ve_tls_enqueue_raw_owned_locked(
     const char * hash_key,
     int flush,
     int64_t * out_log_id,
-    int reserved_bytes
+    int reserved_bytes,
+    uint32_t raw_body_crc32
 ) {
     VE_TLS_ALLOC_SITE("hk_owned");
     char * hk_owned = NULL;
@@ -593,7 +608,7 @@ static ve_tls_result ve_tls_enqueue_raw_owned_locked(
         if (reserved_bytes) {
             ve_tls_release_queue_reservation_locked(producer, size);
         }
-        ve_tls_free(data);
+        ve_tls_payload_free(data);
         return VE_TLS_CLOSED;
     }
     if (hash_key && hash_key[0] != 0) {
@@ -602,7 +617,7 @@ static ve_tls_result ve_tls_enqueue_raw_owned_locked(
             if (reserved_bytes) {
                 ve_tls_release_queue_reservation_locked(producer, size);
             }
-            ve_tls_free(data);
+            ve_tls_payload_free(data);
             ve_tls_metric_inc_u64(&producer->m_logs_dropped_total, 1);
             ve_tls_metric_inc_u64(&producer->m_bytes_dropped_total, size);
             ve_tls_metrics_emit(producer, "log_dropped_enqueue_alloc_failed", 1, (int64_t)size);
@@ -615,7 +630,8 @@ static ve_tls_result ve_tls_enqueue_raw_owned_locked(
     if (persistent) {
         ve_tls_persistent_record_view record = {
             .hash_key = hk_owned, .payload = data, .payload_size = size,
-            .flags = VE_TLS_PERSISTENT_RECORD_FLAG_RAW, .raw_time_ms = time_ms
+            .flags = VE_TLS_PERSISTENT_RECORD_FLAG_RAW, .raw_time_ms = time_ms,
+            .payload_crc32 = raw_body_crc32, .has_payload_crc32 = 1
         };
         ve_tls_wal_append append = {0};
         ve_tls_result prc = ve_tls_persistent_append_with_retry_locked(producer, &record, &append);
@@ -623,28 +639,29 @@ static ve_tls_result ve_tls_enqueue_raw_owned_locked(
         if (out_log_id) *out_log_id = id;
         if (prc != VE_TLS_OK) {
             ve_tls_free(hk_owned);
-            ve_tls_free(data);
+            ve_tls_payload_free(data);
             return prc;
         }
         qrc = -1;
         if (ve_tls_persistent_can_enqueue_locked(producer, size)) {
-            qrc = ve_tls_queue_push_owned(producer, data, size, id, time_ms, time_ns, has_time_ns ? 1 : 0, hk_owned);
+            qrc = ve_tls_queue_push_wal_owned(producer, data, size, id, time_ms, time_ns,
+                has_time_ns ? 1 : 0, hk_owned, raw_body_crc32, ve_tls_wal_append_span(&append));
         }
         ve_tls_wal_append_finish_locked(producer, &append, qrc != 0);
         if (qrc != 0) {
             ve_tls_free(hk_owned);
-            ve_tls_free(data);
+            ve_tls_payload_free(data);
             return VE_TLS_OK;
         }
     } else {
         assert(reserved_bytes);
         id = ve_tls_producer_next_log_id(producer);
         if (out_log_id) *out_log_id = id;
-        qrc = ve_tls_queue_push_reserved_owned(producer, data, size, id, time_ms, time_ns, has_time_ns ? 1 : 0, hk_owned);
+        qrc = ve_tls_queue_push_reserved_owned(producer, data, size, id, time_ms, time_ns, has_time_ns ? 1 : 0, hk_owned, raw_body_crc32);
         if (qrc != 0) {
             ve_tls_release_queue_reservation_locked(producer, size);
             ve_tls_free(hk_owned);
-            ve_tls_free(data);
+            ve_tls_payload_free(data);
             return VE_TLS_DROP_ERROR;
         }
     }
@@ -714,7 +731,8 @@ static ve_tls_result ve_tls_producer_add_log_kv_persistent_locked(
     }
     ve_tls_persistent_record_view record = {
         .hash_key = norm_key, .payload = builder->logs, .payload_size = raw_log_size,
-        .flags = flush ? VE_TLS_PERSISTENT_RECORD_FLAG_FLUSH : 0
+        .flags = flush ? VE_TLS_PERSISTENT_RECORD_FLAG_FLUSH : 0,
+        .payload_crc32 = builder->logs_crc ^ UINT32_MAX, .has_payload_crc32 = 1
     };
     ve_tls_wal_append append = {0};
     ve_tls_result rc = ve_tls_persistent_append_with_retry_locked(producer, &record, &append);
@@ -727,6 +745,7 @@ static ve_tls_result ve_tls_producer_add_log_kv_persistent_locked(
     if (ve_tls_persistent_can_enqueue_locked(producer, raw_log_size)) {
         builder->start_id = record.log_id;
         builder->end_id = record.log_id;
+        builder->wal_span = ve_tls_wal_append_span(&append);
         ingress_task = (ve_tls_ingress_task) {
             .norm_key = norm_key, .batch = builder, .force_flush = flush ? 1 : 0
         };
@@ -833,7 +852,7 @@ static int ve_tls_recover_record_to_builder(ve_tls_persistent_record * wal_recor
     }
     if (raw) {
         queue_time_ms = wal_record->raw_time_ms;
-    } else if (expired) {
+    } else if (expired && ve_tls_wal_crc32(payload, payload_size) == wal_record->payload_crc32) {
         int rewrite_rc = ve_tls_log_payload_rewrite_time(
             payload, payload_size, now_ms, &rewritten, &rewritten_size);
         if (rewrite_rc == -1) {
@@ -855,6 +874,8 @@ static int ve_tls_recover_record_to_builder(ve_tls_persistent_record * wal_recor
     ve_tls_log_group_builder record = {
         .logs = rewritten ? rewritten : (unsigned char *)payload,
         .logs_len = rewritten ? rewritten_size : payload_size,
+        .logs_crc = rewritten ? ve_tls_wal_crc32_update(UINT32_MAX, rewritten, rewritten_size)
+                              : wal_record->payload_crc32 ^ UINT32_MAX,
         .log_count = 1,
         .earliest = queue_time_ms,
         .latest = queue_time_ms,
@@ -862,7 +883,8 @@ static int ve_tls_recover_record_to_builder(ve_tls_persistent_record * wal_recor
         .end_id = log_id,
         .last_time_ms = queue_time_ms,
         .first_append_ms = now_ms,
-        .recovered = 1
+        .recovered = 1,
+        .wal_span = wal_record->wal_span
     };
     ve_tls_ingress_task task = {
         .norm_key = ve_tls_normalize_hash_key(producer, hash_key),
@@ -873,8 +895,8 @@ static int ve_tls_recover_record_to_builder(ve_tls_persistent_record * wal_recor
     int rc = ve_tls_recovery_admit_locked(producer, record.logs_len, !ctx->wait_for_space, ctx->startup);
     if (rc == 0) {
         if (raw) {
-            rc = ve_tls_queue_push_owned(producer, wal_record->payload, payload_size, log_id,
-                queue_time_ms, 0, 0, wal_record->hash_key);
+            rc = ve_tls_queue_push_wal_owned(producer, wal_record->payload, payload_size, log_id,
+                queue_time_ms, 0, 0, wal_record->hash_key, wal_record->payload_crc32, wal_record->wal_span);
             if (rc == 0) {
                 wal_record->payload = NULL;
                 wal_record->hash_key = NULL;
@@ -896,7 +918,7 @@ static int ve_tls_recover_record_to_builder(ve_tls_persistent_record * wal_recor
     }
     if (producer->flush_requested) producer->config.platform.cond_broadcast(producer->cond);
     producer->config.platform.mutex_unlock(producer->mutex);
-    ve_tls_free(rewritten);
+    ve_tls_payload_free(rewritten);
     return rc;
 }
 
@@ -951,6 +973,7 @@ typedef struct {
 
 typedef struct {
     size_t logs_len;
+    uint32_t logs_crc;
     int32_t log_count;
     int64_t earliest;
     int64_t latest;
@@ -985,6 +1008,7 @@ static void ve_tls_tls_batch_checkpoint_save(
         return;
     }
     checkpoint->logs_len = builder->logs_len;
+    checkpoint->logs_crc = builder->logs_crc;
     checkpoint->log_count = builder->log_count;
     checkpoint->earliest = builder->earliest;
     checkpoint->latest = builder->latest;
@@ -1007,6 +1031,7 @@ static void ve_tls_tls_batch_rollback_append(
         return;
     }
     builder->logs_len = checkpoint->logs_len;
+    builder->logs_crc = checkpoint->logs_crc;
     builder->log_count = checkpoint->log_count;
     builder->earliest = checkpoint->earliest;
     builder->latest = checkpoint->latest;
@@ -1023,6 +1048,26 @@ static void ve_tls_tls_batch_rollback_append(
 }
 
 static int ve_tls_wait_buffer_space_locked(ve_tls_producer * producer, size_t need_bytes, int reserve_for_send);
+/* Each WAL admission has one frame. Grow the locator table within the same
+ * ingress budget as its builder. Sealing early keeps progress possible if
+ * allocation or headroom is exhausted; a singleton uses its inline locator. */
+static int ve_tls_builder_has_wal_slot(ve_tls_producer *p, ve_tls_log_group_builder *b, size_t incoming) {
+    if (b->wal_count <= b->wal_more_cap) return 1;
+    size_t cap = b->wal_more_cap ? b->wal_more_cap * 2 : 8;
+    if (cap > SIZE_MAX / sizeof(*b->wal_more)) return 0;
+    size_t extra = (cap - b->wal_more_cap) * sizeof(*b->wal_more);
+    if (incoming > SIZE_MAX - extra) return 0;
+    size_t need = incoming + extra;
+    if (!ve_tls_has_live_buffer_space_locked(p, need, 0) ||
+        !ve_tls_has_buffer_space_locked(p, need, 1)) return 0;
+    ve_tls_wal_span *spans = ve_tls_realloc(b->wal_more, cap * sizeof(*spans));
+    if (!spans) return 0;
+    b->wal_more = spans;
+    b->wal_more_cap = cap;
+    p->queue_bytes += extra;
+    return 1;
+}
+
 int ve_tls_ingress_task_merge_locked(ve_tls_producer * producer, const ve_tls_ingress_task * task) {
     if (!producer || !task || !task->batch || task->batch->log_count == 0 || task->batch->logs_len == 0) {
         return 0;
@@ -1073,12 +1118,17 @@ int ve_tls_ingress_task_merge_locked(ve_tls_producer * producer, const ve_tls_in
          tb->start_id != b->end_id + 1 ||
          ((tb->recovered || b->recovered) &&
           (b->logs_len > producer->recovery_batch_bytes ||
-           tb->logs_len > producer->recovery_batch_bytes - b->logs_len)))) {
+           tb->logs_len > producer->recovery_batch_bytes - b->logs_len)) ||
+         !ve_tls_builder_has_wal_slot(producer, b, tb->logs_len))) {
         ve_tls_log_group_builder * sealed = b;
         if (is_default_builder) {
             producer->default_builder = NULL;
         } else {
             q->builder = NULL;
+            if (!producer->fast_send) {
+                q->reserved_pending++;
+                sealed->key_slot_reserved = 1;
+            }
         }
         sealed->next = NULL;
         if (producer->sealed_tail) {
@@ -1105,10 +1155,20 @@ int ve_tls_ingress_task_merge_locked(ve_tls_producer * producer, const ve_tls_in
         b->first_append_ms = tb->first_append_ms > 0 ? tb->first_append_ms : (producer->config.platform.time_ms ? producer->config.platform.time_ms() : 0);
     }
     size_t prev = b->logs_len;
-    if (ve_tls_log_builder_append(b, tb->logs, tb->logs_len, tb->log_count, tb->earliest, tb->latest, tb->start_id, tb->end_id, tb->last_time_ms, tb->last_time_ns, tb->last_has_time_ns) != 0) {
+    /* A WAL append can release the producer mutex. Carry a changed scratch
+       record into the batch as failed so the manager rereads its WAL span.
+       This also covers a TLS batch that waited in the ingress queue. */
+    int source_changed = 0;
+    if (ve_tls_log_builder_append_checked(b, tb->logs, tb->logs_len, tb->log_count, tb->earliest, tb->latest, tb->start_id, tb->end_id, tb->last_time_ms, tb->last_time_ns, tb->last_has_time_ns, tb->logs_crc, &source_changed) != 0) {
         return -1;
     }
+    b->integrity_failed |= tb->integrity_failed || source_changed;
     size_t delta = b->logs_len - prev;
+    if (producer->persistent) {
+        if (b->wal_count == 0) b->wal_span = tb->wal_span;
+        else b->wal_more[b->wal_count - 1] = tb->wal_span;
+        ++b->wal_count;
+    }
     producer->queue_bytes += delta;
     if (tb->recovered && !b->recovered) {
         b->recovered = 1;
@@ -1127,6 +1187,10 @@ int ve_tls_ingress_task_merge_locked(ve_tls_producer * producer, const ve_tls_in
             producer->default_builder = NULL;
         } else {
             q->builder = NULL;
+            if (!producer->fast_send) {
+                q->reserved_pending++;
+                sealed->key_slot_reserved = 1;
+            }
         }
         sealed->next = NULL;
         if (producer->sealed_tail) {
@@ -1178,6 +1242,7 @@ static int ve_tls_tls_batch_flush_locked(ve_tls_producer * producer, const char 
     }
     ingress_batch->logs = tb->logs;
     ingress_batch->logs_len = tb->logs_len;
+    ingress_batch->logs_crc = tb->logs_crc;
     ingress_batch->logs_cap = tb->logs_cap;
     ingress_batch->log_count = tb->log_count;
     ingress_batch->earliest = tb->earliest;
@@ -1191,6 +1256,7 @@ static int ve_tls_tls_batch_flush_locked(ve_tls_producer * producer, const char 
     tb->logs = NULL;
     tb->logs_len = 0;
     tb->logs_cap = 0;
+    tb->logs_crc = UINT32_MAX;
     tb->log_count = 0;
     tb->earliest = 0;
     tb->latest = 0;
@@ -1211,6 +1277,7 @@ static int ve_tls_tls_batch_flush_locked(ve_tls_producer * producer, const char 
     if (qrc != 0) {
         tb->logs = ingress_batch->logs;
         tb->logs_len = ingress_batch->logs_len;
+        tb->logs_crc = ingress_batch->logs_crc;
         tb->logs_cap = ingress_batch->logs_cap;
         tb->log_count = ingress_batch->log_count;
         tb->earliest = ingress_batch->earliest;
@@ -1430,7 +1497,7 @@ static int ve_tls_producer_send_queue_count_locked(ve_tls_producer * producer) {
         return 0;
     }
     producer->send_queue.platform->mutex_lock(producer->send_queue.mutex);
-    size_t sc = producer->send_queue.count;
+    size_t sc = producer->send_queue.count + producer->send_queue.in_transit;
     producer->send_queue.platform->mutex_unlock(producer->send_queue.mutex);
     return sc != 0;
 }
@@ -1440,7 +1507,8 @@ static int ve_tls_producer_is_flush_stage_drained_locked(ve_tls_producer * produ
         return 1;
     }
     if (producer->queue_count != 0 || producer->ingress_queue_count != 0 || producer->worker_flushing_count > 0 ||
-        producer->active_persistent_appends > 0 || producer->recovering || producer->sealed_head) {
+        producer->active_persistent_appends > 0 || producer->recovering || producer->sealed_head ||
+        producer->send_queue_bytes != 0) {
         return 0;
     }
     if (ve_tls_producer_send_queue_count_locked(producer)) {
@@ -1468,7 +1536,10 @@ int ve_tls_producer_is_drained_locked(ve_tls_producer * producer) {
     if (!ve_tls_producer_is_flush_stage_drained_locked(producer)) {
         return 0;
     }
-    if (__atomic_load_n(&producer->fast_inflight, __ATOMIC_RELAXED) > 0) {
+    if (producer->inflight_bytes != 0) {
+        return 0;
+    }
+    if (__atomic_load_n(&producer->fast_inflight, __ATOMIC_ACQUIRE) > 0) {
         return 0;
     }
     for (size_t i = 0; i < producer->key_bucket_count; i++) {
@@ -1543,6 +1614,7 @@ static ve_tls_result ve_tls_producer_begin_close_locked(ve_tls_producer * produc
     producer->config.platform.cond_broadcast(producer->cond);
     if (producer->recovery_cond) producer->config.platform.cond_broadcast(producer->recovery_cond);
     if (producer->send_cond) {
+        producer->send_cond_seq++;
         producer->config.platform.cond_broadcast(producer->send_cond);
     }
     return VE_TLS_OK;
@@ -1554,6 +1626,7 @@ static void ve_tls_producer_finish_close_locked(ve_tls_producer * producer) {
     producer->config.platform.cond_broadcast(producer->cond);
     if (producer->recovery_cond) producer->config.platform.cond_broadcast(producer->recovery_cond);
     if (producer->send_cond) {
+        producer->send_cond_seq++;
         producer->config.platform.cond_broadcast(producer->send_cond);
     }
 }
@@ -1567,6 +1640,21 @@ void ve_tls_config_init(ve_tls_config * config) {
     memcpy(config, &defaults, VE_TLS_CONFIG_LEGACY_SIZE);
 }
 
+static size_t ve_tls_config_expected_size_for_version(uint32_t config_version) {
+    switch (config_version) {
+        case VE_TLS_CONFIG_VERSION_1:
+            return VE_TLS_CONFIG_VERSION_1_SIZE;
+        case VE_TLS_CONFIG_VERSION_2:
+            return VE_TLS_CONFIG_VERSION_2_SIZE;
+        case VE_TLS_CONFIG_VERSION_3:
+            return VE_TLS_CONFIG_VERSION_3_SIZE;
+        case VE_TLS_CONFIG_VERSION_4:
+            return VE_TLS_CONFIG_VERSION_4_SIZE;
+        default:
+            return 0;
+    }
+}
+
 ve_tls_result ve_tls_config_init_versioned(
     ve_tls_config * config,
     size_t config_size,
@@ -1577,13 +1665,7 @@ ve_tls_result ve_tls_config_init_versioned(
     if (!config) {
         return VE_TLS_INVALID;
     }
-    expected_size = config_version == VE_TLS_CONFIG_VERSION_1
-        ? VE_TLS_CONFIG_VERSION_1_SIZE
-        : (config_version == VE_TLS_CONFIG_VERSION_2
-            ? VE_TLS_CONFIG_VERSION_2_SIZE
-            : (config_version == VE_TLS_CONFIG_VERSION_3
-                ? VE_TLS_CONFIG_VERSION_3_SIZE
-                : 0));
+    expected_size = ve_tls_config_expected_size_for_version(config_version);
     if (expected_size == 0 || config_size != expected_size) {
         return VE_TLS_INVALID;
     }
@@ -1691,8 +1773,7 @@ static ve_tls_producer * ve_tls_producer_create_current(
         return NULL;
     }
     if (ve_tls_obj_pool_init(&producer->send_task_pool, sizeof(ve_tls_send_task), 2048) != 0 ||
-        ve_tls_obj_pool_init(&producer->header_buf_pool, 1024, 1024) != 0 ||
-        ve_tls_obj_pool_init(&producer->compress_buf_pool, 64 * 1024, 256) != 0) {
+        ve_tls_obj_pool_init(&producer->header_buf_pool, 1024, 1024) != 0) {
         ve_tls_producer_destroy(producer);
         return NULL;
     }
@@ -1862,11 +1943,21 @@ ve_tls_producer * ve_tls_producer_create_exclusive_persistence_with_status(
     size_t config_size,
     ve_tls_create_status * status
 ) {
-    if (!config || config_size != sizeof(ve_tls_config) || !config->use_persistent) {
+    if (!config || !config->use_persistent) {
         if (status) *status = VE_TLS_CREATE_INVALID_CONFIG;
         return NULL;
     }
-    return ve_tls_producer_create_current(config, NULL, 1, status);
+    if (config_size == VE_TLS_CONFIG_VERSION_4_SIZE) {
+        return ve_tls_producer_create_current(config, NULL, 1, status);
+    }
+    if (config_size == VE_TLS_CONFIG_VERSION_3_SIZE) {
+        ve_tls_config current;
+        ve_tls_producer_config_init(&current);
+        memcpy(&current, config, VE_TLS_CONFIG_VERSION_3_SIZE);
+        return ve_tls_producer_create_current(&current, NULL, 1, status);
+    }
+    if (status) *status = VE_TLS_CREATE_INVALID_CONFIG;
+    return NULL;
 }
 
 ve_tls_producer * ve_tls_producer_create_exclusive_persistence(
@@ -1892,17 +1983,11 @@ ve_tls_producer * ve_tls_producer_create_versioned(
     uint32_t config_version
 ) {
     ve_tls_config current;
-    size_t expected_size = config_version == VE_TLS_CONFIG_VERSION_1
-        ? VE_TLS_CONFIG_VERSION_1_SIZE
-        : (config_version == VE_TLS_CONFIG_VERSION_2
-            ? VE_TLS_CONFIG_VERSION_2_SIZE
-            : (config_version == VE_TLS_CONFIG_VERSION_3
-                ? VE_TLS_CONFIG_VERSION_3_SIZE
-                : 0));
+    size_t expected_size = ve_tls_config_expected_size_for_version(config_version);
     if (!config || expected_size == 0 || config_size != expected_size) {
         return NULL;
     }
-    if (config_version == VE_TLS_CONFIG_VERSION_3) {
+    if (config_version == VE_TLS_CONFIG_VERSION_4) {
         return ve_tls_producer_create_current(config, NULL, 0, NULL);
     }
     ve_tls_producer_config_init(&current);
@@ -1930,23 +2015,18 @@ ve_tls_producer * ve_tls_producer_create_with_api_key_versioned(
     const char * api_key
 ) {
     ve_tls_config current;
-    size_t expected_size = config_version == VE_TLS_CONFIG_VERSION_1
-        ? VE_TLS_CONFIG_VERSION_1_SIZE
-        : (config_version == VE_TLS_CONFIG_VERSION_2
-            ? VE_TLS_CONFIG_VERSION_2_SIZE
-            : (config_version == VE_TLS_CONFIG_VERSION_3
-                ? VE_TLS_CONFIG_VERSION_3_SIZE
-                : 0));
+    size_t expected_size = ve_tls_config_expected_size_for_version(config_version);
     if (!config || expected_size == 0 || config_size != expected_size) {
         return NULL;
     }
-    if (config_version == VE_TLS_CONFIG_VERSION_3) {
+    if (config_version == VE_TLS_CONFIG_VERSION_4) {
         return ve_tls_producer_create_current(config, api_key, 0, NULL);
     }
     ve_tls_producer_config_init(&current);
     memcpy(&current, config, expected_size);
     return ve_tls_producer_create_current(&current, api_key, 0, NULL);
 }
+
 
 static void ve_tls_runtime_update_finish(ve_tls_producer * producer) {
     producer->config.platform.mutex_lock(producer->mutex);
@@ -2379,6 +2459,7 @@ void ve_tls_producer_destroy(ve_tls_producer * producer) {
         producer->config.platform.cond_broadcast(producer->cond);
         if (producer->recovery_cond) producer->config.platform.cond_broadcast(producer->recovery_cond);
         if (producer->send_cond) {
+            producer->send_cond_seq++;
             producer->config.platform.cond_broadcast(producer->send_cond);
         }
         while (producer->runtime_updates_inflight > 0 || producer->active_persistent_appends > 0 ||
@@ -2444,7 +2525,7 @@ void ve_tls_producer_destroy(ve_tls_producer * producer) {
     ve_tls_runtime_snapshot_clear(producer);
     ve_tls_obj_pool_destroy(&producer->send_task_pool);
     ve_tls_obj_pool_destroy(&producer->header_buf_pool);
-    ve_tls_obj_pool_destroy(&producer->compress_buf_pool);
+    ve_tls_payload_trim_idle();
     ve_tls_free(producer->cfg_group_suffix);
     ve_tls_free(producer->cfg_endpoint);
     ve_tls_free(producer->cfg_region);
@@ -2773,6 +2854,9 @@ void ve_tls_producer_release_send_queue_task_bytes(ve_tls_producer * producer, c
         producer->send_queue_bytes = 0;
     }
     producer->config.platform.cond_broadcast(producer->cond);
+    if (producer->send_cond) {
+        producer->config.platform.cond_broadcast(producer->send_cond);
+    }
     producer->config.platform.mutex_unlock(producer->mutex);
 }
 
@@ -2791,6 +2875,9 @@ void ve_tls_producer_move_send_task_to_inflight(ve_tls_producer * producer, cons
         producer->send_queue_bytes = 0;
     }
     producer->inflight_bytes += bytes;
+    if (producer->send_cond) {
+        producer->config.platform.cond_broadcast(producer->send_cond);
+    }
     producer->config.platform.mutex_unlock(producer->mutex);
 }
 
@@ -2809,6 +2896,9 @@ void ve_tls_producer_release_inflight_task_bytes(ve_tls_producer * producer, con
         producer->inflight_bytes = 0;
     }
     producer->config.platform.cond_broadcast(producer->cond);
+    if (producer->send_cond) {
+        producer->config.platform.cond_broadcast(producer->send_cond);
+    }
     producer->config.platform.mutex_unlock(producer->mutex);
 }
 
@@ -2867,6 +2957,114 @@ int ve_tls_producer_transfer_wal_body(ve_tls_producer * producer, ve_tls_send_ta
     producer->config.platform.cond_broadcast(producer->cond);
     producer->config.platform.mutex_unlock(producer->mutex);
     return 0;
+}
+
+int ve_tls_producer_reserve_sender_scratch_deadline(
+    ve_tls_producer * producer,
+    size_t bytes,
+    int allow_forward_progress,
+    int64_t deadline_ms,
+    int * out_holds_token
+) {
+    if (out_holds_token) {
+        *out_holds_token = 0;
+    }
+    if (!producer || !producer->mutex) {
+        return -1;
+    }
+    if (bytes == 0) {
+        return 0;
+    }
+    if (bytes == (size_t)-1) {
+        return -1;
+    }
+    if (deadline_ms > 0 && producer->config.platform.time_ms &&
+        producer->config.platform.time_ms() >= deadline_ms) {
+        return VE_TLS_SCRATCH_WAIT_DEADLINE;
+    }
+    producer->config.platform.mutex_lock(producer->mutex);
+    if (bytes > (size_t)-1 - producer->scratch_bytes) {
+        producer->config.platform.mutex_unlock(producer->mutex);
+        return -1;
+    }
+    if (!allow_forward_progress) {
+        if (!ve_tls_has_buffer_space_locked(producer, bytes, 1)) {
+            producer->config.platform.mutex_unlock(producer->mutex);
+            return -1;
+        }
+        producer->scratch_bytes += bytes;
+        producer->config.platform.mutex_unlock(producer->mutex);
+        return 0;
+    }
+    while (!producer->stop &&
+           !ve_tls_has_buffer_space_locked(producer, bytes, 1) &&
+           producer->sender_scratch_active > 0) {
+        if (deadline_ms > 0 && producer->config.platform.time_ms) {
+            int64_t now = producer->config.platform.time_ms();
+            if (now >= deadline_ms) {
+                producer->config.platform.mutex_unlock(producer->mutex);
+                return VE_TLS_SCRATCH_WAIT_DEADLINE;
+            }
+            int64_t rem = deadline_ms - now;
+            if (rem > 50) {
+                rem = 50;
+            }
+            if (producer->config.platform.cond_timedwait_ms) {
+                (void)producer->config.platform.cond_timedwait_ms(producer->cond, producer->mutex, rem);
+            } else {
+                producer->config.platform.mutex_unlock(producer->mutex);
+                if (producer->config.platform.sleep_ms) {
+                    producer->config.platform.sleep_ms(rem > 10 ? 10 : rem);
+                }
+                producer->config.platform.mutex_lock(producer->mutex);
+            }
+        } else {
+            producer->config.platform.cond_wait(producer->cond, producer->mutex);
+        }
+    }
+    if (producer->stop) {
+        producer->config.platform.mutex_unlock(producer->mutex);
+        return VE_TLS_SCRATCH_WAIT_CLOSED;
+    }
+    if (deadline_ms > 0 && producer->config.platform.time_ms &&
+        producer->config.platform.time_ms() >= deadline_ms) {
+        producer->config.platform.mutex_unlock(producer->mutex);
+        return VE_TLS_SCRATCH_WAIT_DEADLINE;
+    }
+    if (bytes > (size_t)-1 - producer->scratch_bytes) {
+        producer->config.platform.mutex_unlock(producer->mutex);
+        return -1;
+    }
+    producer->scratch_bytes += bytes;
+    producer->sender_scratch_active++;
+    if (out_holds_token) {
+        *out_holds_token = 1;
+    }
+    producer->config.platform.mutex_unlock(producer->mutex);
+    return 0;
+}
+
+void ve_tls_producer_release_sender_scratch(
+    ve_tls_producer * producer,
+    size_t bytes,
+    int holds_token
+) {
+    if (!producer || !producer->mutex || (bytes == 0 && !holds_token)) {
+        return;
+    }
+    producer->config.platform.mutex_lock(producer->mutex);
+    if (bytes > 0) {
+        if (producer->scratch_bytes >= bytes) {
+            producer->scratch_bytes -= bytes;
+        } else {
+            producer->scratch_bytes = 0;
+        }
+    }
+    if (holds_token && producer->sender_scratch_active > 0) {
+        producer->sender_scratch_active--;
+    }
+    producer->config.platform.cond_broadcast(producer->cond);
+    producer->config.platform.mutex_unlock(producer->mutex);
 }
 
 void ve_tls_producer_release_scratch_bytes(ve_tls_producer * producer, size_t bytes) {
@@ -2967,7 +3165,7 @@ ve_tls_result ve_tls_producer_add_log_raw_time_parts_with_id(ve_tls_producer * p
     if (!persistent) producer->queue_bytes += log_size;
     producer->config.platform.mutex_unlock(producer->mutex);
 
-    unsigned char * copy = (unsigned char *)ve_tls_malloc(log_size);
+    unsigned char * copy = (unsigned char *)ve_tls_payload_malloc(log_size);
     if (!copy) {
         producer->config.platform.mutex_lock(producer->mutex);
         if (!persistent) ve_tls_release_queue_reservation_locked(producer, log_size);
@@ -2978,10 +3176,11 @@ ve_tls_result ve_tls_producer_add_log_raw_time_parts_with_id(ve_tls_producer * p
         ve_tls_metrics_emit(producer, "log_dropped", 1, (int64_t)log_size);
         return VE_TLS_DROP_ERROR;
     }
+    uint32_t crc32 = ve_tls_wal_crc32((const unsigned char *)log_buf, log_size);
     memcpy(copy, log_buf, log_size);
     producer->config.platform.mutex_lock(producer->mutex);
     const char * hk = ve_tls_normalize_hash_key(producer, NULL);
-    ve_tls_result rc = ve_tls_enqueue_raw_owned_locked(producer, copy, log_size, time_ms, time_ns, has_time_ns ? 1 : 0, hk, flush, out_log_id, !persistent);
+    ve_tls_result rc = ve_tls_enqueue_raw_owned_locked(producer, copy, log_size, time_ms, time_ns, has_time_ns ? 1 : 0, hk, flush, out_log_id, !persistent, crc32);
     producer->config.platform.mutex_unlock(producer->mutex);
     return rc;
 }
@@ -3123,6 +3322,10 @@ static ve_tls_result ve_tls_producer_add_log_kv_lens_time_parts_hashkey(
             producer->default_builder = NULL;
         } else {
             q->builder = NULL;
+            if (!producer->fast_send) {
+                q->reserved_pending++;
+                sealed->key_slot_reserved = 1;
+            }
         }
         sealed->next = NULL;
         if (producer->sealed_tail) {
@@ -3154,6 +3357,10 @@ static ve_tls_result ve_tls_producer_add_log_kv_lens_time_parts_hashkey(
                 producer->default_builder = NULL;
             } else {
                 q->builder = NULL;
+                if (!producer->fast_send) {
+                    q->reserved_pending++;
+                    sealed->key_slot_reserved = 1;
+                }
             }
             sealed->next = NULL;
             if (producer->sealed_tail) {
@@ -3806,6 +4013,7 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
         }
     }
     typedef struct {
+        int64_t start_id;
         int64_t id;
         int64_t time_ms;
         unsigned char has_ns;
@@ -3814,6 +4022,8 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
         uint32_t hk_len;
         unsigned char * data;
         uint32_t data_size;
+        uint32_t raw_crc32;
+        unsigned char has_raw_crc32;
         int owned;
     } ve_tls_export_rec;
 
@@ -3847,6 +4057,7 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
         size_t idx = (producer->queue_head + i) % producer->queue_cap;
         ve_tls_log_item * it = &producer->queue[idx];
         ve_tls_export_rec * r = &recs[rlen++];
+        r->start_id = it->id;
         r->id = it->id;
         r->time_ms = it->time_ms;
         r->has_ns = (unsigned char)(it->has_time_ns ? 1 : 0);
@@ -3855,15 +4066,23 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
         r->hk_len = it->hash_key ? (uint32_t)strlen(it->hash_key) : 0;
         r->data = it->data;
         r->data_size = (uint32_t)it->size;
+        r->raw_crc32 = it->raw_body_crc32;
+        r->has_raw_crc32 = 1;
         r->owned = 0;
     }
     if (producer->default_builder && producer->default_builder->log_count > 0) {
         ve_tls_send_task t;
-        if (ve_tls_builder_to_send_task(producer, producer->default_builder, &t) != 0 || !t.body || t.body_size == 0) {
+        memset(&t, 0, sizeof(t));
+        if (ve_tls_builder_to_send_task(producer, producer->default_builder, &t) != 0 ||
+            !t.body || t.body_size == 0 || t.integrity_failed) {
+            if (t.integrity_failed) {
+                ve_tls_metrics_emit(producer, "pb_batch_crc_mismatch", t.start_id, t.end_id);
+            }
+            ve_tls_send_task_free(&t);
             for (size_t k = producer->queue_count; k < rlen; k++) {
                 if (recs[k].owned) {
                     ve_tls_free(recs[k].hk);
-                    ve_tls_free(recs[k].data);
+                    ve_tls_payload_free(recs[k].data);
                 }
             }
             ve_tls_free(recs);
@@ -3871,6 +4090,7 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
             return VE_TLS_DROP_ERROR;
         }
         ve_tls_export_rec * r = &recs[rlen++];
+        r->start_id = producer->default_builder->start_id;
         r->id = producer->default_builder->end_id;
         r->time_ms = producer->default_builder->last_time_ms;
         r->has_ns = (unsigned char)(producer->default_builder->last_has_time_ns ? 1 : 0);
@@ -3879,6 +4099,8 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
         r->hk_len = t.hash_key ? (uint32_t)strlen(t.hash_key) : 0;
         r->data = t.body;
         r->data_size = (uint32_t)t.body_size;
+        r->raw_crc32 = t.raw_body_crc32;
+        r->has_raw_crc32 = t.has_raw_body_crc32;
         r->owned = 1;
         t.hash_key = NULL;
         t.body = NULL;
@@ -3890,11 +4112,17 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
                 continue;
             }
             ve_tls_send_task t;
-            if (ve_tls_builder_to_send_task(producer, q->builder, &t) != 0 || !t.body || t.body_size == 0) {
+            memset(&t, 0, sizeof(t));
+            if (ve_tls_builder_to_send_task(producer, q->builder, &t) != 0 ||
+                !t.body || t.body_size == 0 || t.integrity_failed) {
+                if (t.integrity_failed) {
+                    ve_tls_metrics_emit(producer, "pb_batch_crc_mismatch", t.start_id, t.end_id);
+                }
+                ve_tls_send_task_free(&t);
                 for (size_t k = producer->queue_count; k < rlen; k++) {
                     if (recs[k].owned) {
                         ve_tls_free(recs[k].hk);
-                        ve_tls_free(recs[k].data);
+                        ve_tls_payload_free(recs[k].data);
                     }
                 }
                 ve_tls_free(recs);
@@ -3902,6 +4130,7 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
                 return VE_TLS_DROP_ERROR;
             }
             ve_tls_export_rec * r = &recs[rlen++];
+            r->start_id = q->builder->start_id;
             r->id = q->builder->end_id;
             r->time_ms = q->builder->last_time_ms;
             r->has_ns = (unsigned char)(q->builder->last_has_time_ns ? 1 : 0);
@@ -3910,6 +4139,8 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
             r->hk_len = t.hash_key ? (uint32_t)strlen(t.hash_key) : 0;
             r->data = t.body;
             r->data_size = (uint32_t)t.body_size;
+            r->raw_crc32 = t.raw_body_crc32;
+            r->has_raw_crc32 = t.has_raw_body_crc32;
             r->owned = 1;
             t.hash_key = NULL;
             t.body = NULL;
@@ -3924,7 +4155,7 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
             for (size_t k = producer->queue_count; k < rlen; k++) {
                 if (recs[k].owned) {
                     ve_tls_free(recs[k].hk);
-                    ve_tls_free(recs[k].data);
+                    ve_tls_payload_free(recs[k].data);
                 }
             }
             ve_tls_free(recs);
@@ -3936,7 +4167,7 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
             for (size_t k = producer->queue_count; k < rlen; k++) {
                 if (recs[k].owned) {
                     ve_tls_free(recs[k].hk);
-                    ve_tls_free(recs[k].data);
+                    ve_tls_payload_free(recs[k].data);
                 }
             }
             ve_tls_free(recs);
@@ -3948,7 +4179,7 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
             for (size_t k = producer->queue_count; k < rlen; k++) {
                 if (recs[k].owned) {
                     ve_tls_free(recs[k].hk);
-                    ve_tls_free(recs[k].data);
+                    ve_tls_payload_free(recs[k].data);
                 }
             }
             ve_tls_free(recs);
@@ -3960,7 +4191,7 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
             for (size_t k = producer->queue_count; k < rlen; k++) {
                 if (recs[k].owned) {
                     ve_tls_free(recs[k].hk);
-                    ve_tls_free(recs[k].data);
+                    ve_tls_payload_free(recs[k].data);
                 }
             }
             ve_tls_free(recs);
@@ -3974,7 +4205,7 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
         for (size_t k = producer->queue_count; k < rlen; k++) {
             if (recs[k].owned) {
                 ve_tls_free(recs[k].hk);
-                ve_tls_free(recs[k].data);
+                ve_tls_payload_free(recs[k].data);
             }
         }
         ve_tls_free(recs);
@@ -4011,12 +4242,25 @@ ve_tls_result ve_tls_producer_export_raw_buffer(ve_tls_producer * producer, unsi
             off += (size_t)r->hk_len;
         }
         memcpy(buf + off, r->data, (size_t)r->data_size);
+        if (r->has_raw_crc32 && ve_tls_wal_crc32(buf + off, (size_t)r->data_size) != r->raw_crc32) {
+            ve_tls_metrics_emit(producer, "pb_batch_crc_mismatch", r->start_id, r->id);
+            ve_tls_free(buf);
+            for (size_t k = producer->queue_count; k < rlen; k++) {
+                if (recs[k].owned) {
+                    ve_tls_free(recs[k].hk);
+                    ve_tls_payload_free(recs[k].data);
+                }
+            }
+            ve_tls_free(recs);
+            producer->config.platform.mutex_unlock(producer->mutex);
+            return VE_TLS_DROP_ERROR;
+        }
         off += (size_t)r->data_size;
     }
     for (size_t k = producer->queue_count; k < rlen; k++) {
         if (recs[k].owned) {
             ve_tls_free(recs[k].hk);
-            ve_tls_free(recs[k].data);
+            ve_tls_payload_free(recs[k].data);
         }
     }
     ve_tls_free(recs);

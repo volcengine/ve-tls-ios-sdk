@@ -38,6 +38,9 @@ final class ObjectiveCFacadeTests: XCTestCase {
         XCTAssertEqual(objcConfiguration.maxLogAge,
                        swiftConfiguration.maxLogAge)
         XCTAssertEqual(objcConfiguration.maxLogAge, 0)
+        XCTAssertFalse(objcConfiguration.rewriteLogTimeToSendTime)
+        XCTAssertEqual(objcConfiguration.rewriteLogTimeToSendTime,
+                       swiftConfiguration.rewriteLogTimeToSendTime)
         XCTAssertEqual(objcConfiguration.automaticLifecycleHandling,
                        swiftConfiguration.automaticLifecycleHandling)
         XCTAssertEqual(objcConfiguration.producerID,
@@ -81,6 +84,7 @@ final class ObjectiveCFacadeTests: XCTestCase {
         objcConfiguration.metadataTags = ["team": "sdk"]
         objcConfiguration.maxLogAge = 86_400
         objcConfiguration.expiredLogPolicy = .drop
+        objcConfiguration.rewriteLogTimeToSendTime = true
         objcConfiguration.unauthorizedPolicy = .drop
         objcConfiguration.callbackQueue = callbackQueue
         objcConfiguration.urlSessionConfiguration = .default
@@ -112,6 +116,7 @@ final class ObjectiveCFacadeTests: XCTestCase {
                                         tags: ["team": "sdk"]))
         XCTAssertEqual(swiftConfiguration.maxLogAge, 86_400)
         XCTAssertEqual(swiftConfiguration.expiredLogPolicy, .drop)
+        XCTAssertTrue(swiftConfiguration.rewriteLogTimeToSendTime)
         XCTAssertEqual(swiftConfiguration.unauthorizedPolicy, .drop)
         XCTAssertEqual(swiftConfiguration.callbackQueue.label, callbackQueue.label)
         XCTAssertEqual(swiftConfiguration.automaticLifecycleHandling, false)
