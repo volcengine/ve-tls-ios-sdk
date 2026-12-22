@@ -103,6 +103,7 @@ core/include/ve_tls_version.h|include/ve_tls_version.h
 adapters/include/ve_tls_platform.h|include/ve_tls_platform.h
 adapters/src/ve_tls_platform_pthread.c|adapters/ve_tls_platform_pthread.c
 core/src/ve_tls_alloc.c|core/src/ve_tls_alloc.c
+core/src/ve_tls_alloc_internal.h|core/src/ve_tls_alloc_internal.h
 core/src/ve_tls_compress.c|core/src/ve_tls_compress.c
 core/src/ve_tls_error.c|core/src/ve_tls_error.c
 core/src/ve_tls_hash.c|core/src/ve_tls_hash.c
@@ -116,6 +117,9 @@ core/src/producer/ve_tls_checkpoint.h|core/src/producer/ve_tls_checkpoint.h
 core/src/producer/ve_tls_env.c|core/src/producer/ve_tls_env.c
 core/src/producer/ve_tls_lease.c|core/src/producer/ve_tls_lease.c
 core/src/producer/ve_tls_lease.h|core/src/producer/ve_tls_lease.h
+core/src/producer/ve_tls_payload_alloc.c|core/src/producer/ve_tls_payload_alloc.c
+core/src/producer/ve_tls_payload_alloc.h|core/src/producer/ve_tls_payload_alloc.h
+core/src/producer/ve_tls_pb_validation.h|core/src/producer/ve_tls_pb_validation.h
 core/src/producer/ve_tls_persistent.c|core/src/producer/ve_tls_persistent.c
 core/src/producer/ve_tls_persistent.h|core/src/producer/ve_tls_persistent.h
 core/src/producer/ve_tls_persistent_format.c|core/src/producer/ve_tls_persistent_format.c

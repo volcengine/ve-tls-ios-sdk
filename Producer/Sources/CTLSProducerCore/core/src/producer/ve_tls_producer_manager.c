@@ -1,12 +1,17 @@
 #include "ve_tls_producer_internal.h"
 #include "ve_tls_persistent.h"
 #include "ve_tls_alloc.h"
+#include "ve_tls_pb_validation.h"
+#include "ve_tls_hash.h"
+
+#include <assert.h>
 
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 #define VE_TLS_SMALL_PAYLOAD_NO_COMPRESS_THRESHOLD 256
+
 
 typedef struct {
     ve_tls_send_done_fn cb;
@@ -127,7 +132,7 @@ static int ve_tls_is_supported_codec(const char * compress_type) {
     return (strcasecmp(compress_type, "lz4") == 0 || strcasecmp(compress_type, "zlib") == 0);
 }
 
-static int ve_tls_should_skip_compress(const char * compress_type, size_t body_size) {
+int ve_tls_should_skip_compress(const char * compress_type, size_t body_size) {
     if (ve_tls_is_none_compress_type(compress_type)) {
         return 1;
     }
@@ -145,92 +150,120 @@ size_t ve_tls_compress_scratch_bound(size_t body_size) {
     return body_size + extra;
 }
 
-static int ve_tls_manager_prepare_send_task(ve_tls_producer * producer, ve_tls_send_task * t, const char ** err_code, const char ** err_msg) {
-    if (!producer || !t || !t->body || t->body_size == 0) {
-        if (err_code) *err_code = "ClientError";
-        if (err_msg) *err_msg = "invalid task";
-        return -1;
-    }
-    if (err_code) *err_code = "ClientError";
-    if (err_msg) *err_msg = "drop";
+enum { VE_TLS_PREPARE_INTEGRITY_FAILED = -2 };
 
+#if defined(VE_TLS_PB_TEST_HOOKS)
+void (*ve_tls_test_after_compress)(ve_tls_send_task * task);
+#endif
+
+static int ve_tls_manager_prepare_send_task(ve_tls_producer * producer, ve_tls_send_task * t, const char ** err_code, const char ** err_msg) {
+    *err_code = "ClientError";
+    *err_msg = "drop";
+    assert(t->has_raw_body_crc32);
     size_t send_size = t->body_size;
     const char * compress_type = producer->config.compress_type ? producer->config.compress_type : "none";
-    if (t->precompressed && t->precompressed_size > 0) {
-        send_size = t->precompressed_size;
-    } else if (!ve_tls_should_skip_compress(compress_type, t->body_size)) {
-        t->precompressed_pool = NULL;
-        size_t pool_cap = producer->compress_buf_pool.obj_size;
-        if (pool_cap > 0 && !producer->persistent) {
-            unsigned char * pooled = (unsigned char *)ve_tls_obj_pool_get(&producer->compress_buf_pool);
-            if (pooled) {
-                size_t pooled_size = 0;
-                int pooled_rc = ve_tls_compress_apply_to_buffer(compress_type, t->body, t->body_size, pooled, pool_cap, &pooled_size);
-                if (pooled_rc == 0 && pooled_size > 0) {
-                    t->precompressed = pooled;
-                    t->precompressed_size = pooled_size;
-                    t->precompressed_pool = &producer->compress_buf_pool;
-                    send_size = pooled_size;
+    if (producer->config.rewrite_log_time_on_send && !t->is_raw) {
+        if (ve_tls_wal_crc32(t->body, t->body_size) != t->raw_body_crc32) {
+            ve_tls_metrics_emit(producer, "pb_batch_crc_mismatch", t->start_id, t->end_id);
+            return VE_TLS_PREPARE_INTEGRITY_FAILED;
+        }
+        /* Defer raw and compressed size limit checks to sender after post-rewrite
+         * length and compression are known (rewriting can shrink payloads, e.g.
+         * when TimeNs is stripped or varint length decreases). */
+        ve_tls_md5(t->body, t->body_size, t->wire_md5);
+        t->has_wire_md5 = 1;
+        return 0;
+    }
+    if (!ve_tls_should_skip_compress(compress_type, t->body_size)) {
+        size_t scratch = ve_tls_compress_scratch_bound(t->body_size);
+        if (!producer->persistent) {
+            /* Preserve the memory-mode fast path. The arena itself reuses
+             * these buffers, so holding a second compression pool is unnecessary. */
+            size_t cap = scratch < 64 * 1024 ? scratch : 64 * 1024;
+            unsigned char * buffer = ve_tls_payload_malloc(cap);
+            if (buffer) {
+                size_t compressed_size = 0;
+                if (ve_tls_compress_apply_to_buffer(compress_type, t->body, t->body_size,
+                        buffer, cap, &compressed_size) == 0 && compressed_size > 0) {
+                    t->precompressed = buffer;
+                    t->precompressed_size = compressed_size;
                 } else {
-                    ve_tls_obj_pool_put(&producer->compress_buf_pool, pooled);
+                    ve_tls_payload_free(buffer);
                 }
             }
         }
-        if (!t->precompressed || t->precompressed_size == 0) {
-            ve_tls_bytes c;
-            memset(&c, 0, sizeof(c));
-            size_t scratch = ve_tls_compress_scratch_bound(t->body_size);
+        if (!t->precompressed) {
             int scratch_rc = -1;
-            if (scratch != (size_t)-1) {
+            if (scratch != SIZE_MAX) {
                 scratch_rc = producer->persistent
                     ? ve_tls_producer_reserve_wal_scratch(producer, scratch)
                     : ve_tls_producer_reserve_scratch_bytes(producer, scratch);
             }
             if (scratch_rc != 0) {
                 /* The complete WAL body is already within the send budget. */
-                if (producer->persistent) goto check_send_size;
-                if (err_code) *err_code = (scratch_rc == -2) ? "ProducerClosed" : (scratch_rc == -3) ? "BufferFullTimeout" : "BufferFull";
-                if (err_msg) *err_msg = "buffer budget exceeded before compression";
+                if (producer->persistent) goto lock_wire;
+                *err_code = scratch_rc == -2 ? "ProducerClosed" : scratch_rc == -3 ? "BufferFullTimeout" : "BufferFull";
+                *err_msg = "buffer budget exceeded before compression";
                 return -1;
             }
-            int c_rc = ve_tls_compress_apply(compress_type, t->body, t->body_size, &c);
-            if (c_rc != 0 || !c.data || c.size == 0) {
+            ve_tls_bytes compressed = {0};
+            int rc = ve_tls_compress_apply_payload(compress_type, t->body, t->body_size, &compressed);
+            if (rc != 0 || !compressed.data || compressed.size == 0) {
+                ve_tls_payload_free(compressed.data);
                 ve_tls_producer_release_scratch_bytes(producer, scratch);
-                if (err_msg) *err_msg = (c_rc == -1) ? "compress failed" : "unsupported compress_type";
-                ve_tls_bytes_free(&c);
+                *err_msg = rc == -1 ? "compress failed" : "unsupported compress_type";
                 return -1;
             }
-            t->precompressed = c.data;
-            t->precompressed_size = c.size;
-            t->precompressed_pool = NULL;
-            send_size = c.size;
-            /* 不立即释放 scratch：把这笔 scratch 预算"中转"挂到 task 上，
-             * 直到 push 阶段把它原子迁移到 send_queue_bytes 为止。这样可以
-             * 避免在 release_scratch 与 reserve_send_task_bytes 之间出现
-             * buffered_bytes 少计的窗口期，从而严格保护 max_buffer_bytes。 */
+            t->precompressed = compressed.data;
+            t->precompressed_size = compressed.size;
+            /* Carry the codec reservation until the send queue takes ownership. */
             t->scratch_held += scratch;
             t->scratch_owner = producer;
         }
+#if defined(VE_TLS_PB_TEST_HOOKS)
+        if (ve_tls_test_after_compress) ve_tls_test_after_compress(t);
+#endif
+        if (ve_tls_wal_crc32(t->body, t->body_size) != t->raw_body_crc32) {
+            ve_tls_metrics_emit(producer, "pb_compress_source_changed", t->start_id, t->end_id);
+            return VE_TLS_PREPARE_INTEGRITY_FAILED;
+        }
+        send_size = t->precompressed_size;
     }
 
-check_send_size:
-    if (producer->config.agg_strategy == 1 && producer->config.agg_max_compressed_bytes_per_request > 0) {
-        size_t maxc = (size_t)producer->config.agg_max_compressed_bytes_per_request;
-        if (send_size > maxc) {
-            if (err_code) *err_code = "PayloadTooLarge";
-            if (err_msg) *err_msg = "payload too large after compression";
-            return -1;
-        }
+lock_wire:
+    if (producer->config.agg_strategy == 1 && producer->config.agg_max_compressed_bytes_per_request > 0 &&
+        send_size > (size_t)producer->config.agg_max_compressed_bytes_per_request) {
+        *err_code = "PayloadTooLarge";
+        *err_msg = "payload too large after compression";
+        return -1;
     }
+    ve_tls_md5(t->precompressed ? t->precompressed : t->body, send_size, t->wire_md5);
+    if (!t->precompressed && ve_tls_wal_crc32(t->body, t->body_size) != t->raw_body_crc32) {
+        ve_tls_metrics_emit(producer, "pb_batch_crc_mismatch", t->start_id, t->end_id);
+        return VE_TLS_PREPARE_INTEGRITY_FAILED;
+    }
+    t->has_wire_md5 = 1;
     return 0;
+}
+
+static void ve_tls_manager_release_task_key_slot(ve_tls_producer * producer, ve_tls_send_task * t) {
+    if (!producer || !t || !t->key_slot_reserved) {
+        return;
+    }
+    const char * nk_rb = ve_tls_normalize_hash_key(producer, t->hash_key);
+    producer->config.platform.mutex_lock(producer->mutex);
+    ve_tls_key_queue_unreserve(producer, nk_rb);
+    producer->config.platform.mutex_unlock(producer->mutex);
+    t->key_slot_reserved = 0;
 }
 
 static int ve_tls_manager_push_send_task(ve_tls_producer * producer, ve_tls_send_task * t) {
     if (!producer || !t || !t->body || t->body_size == 0) {
+        ve_tls_manager_release_task_key_slot(producer, t);
         return -1;
     }
     ve_tls_metric_inc_u64(&producer->m_batches_built_total, 1);
-    if (!producer->fast_send) {
+    if (!producer->fast_send && !t->key_slot_reserved) {
         producer->config.platform.mutex_lock(producer->mutex);
         const char * nk = ve_tls_normalize_hash_key(producer, t->hash_key);
         int reserve_ok = (ve_tls_key_queue_reserve(producer, nk) == 0);
@@ -241,6 +274,7 @@ static int ve_tls_manager_push_send_task(ve_tls_producer * producer, ve_tls_send
             ve_tls_send_task_free(t);
             return -1;
         }
+        t->key_slot_reserved = 1;
     }
     int wait_ms = 0;
     if (producer->persistent) {
@@ -277,13 +311,7 @@ static int ve_tls_manager_push_send_task(ve_tls_producer * producer, ve_tls_send
             ve_tls_metrics_emit(producer, "send_budget_drop", 1, 0);
             ve_tls_manager_drop_range(producer, t->batch_bytes, t->start_id, t->end_id, "BufferFull", "buffer budget exceeded");
         }
-        if (!producer->fast_send) {
-            /* reserve 已增加 key_queue_count，需要在 push 失败路径回滚，避免 ttl<=0 时永久占用 max_active 名额。 */
-            const char * nk_rb = ve_tls_normalize_hash_key(producer, t->hash_key);
-            producer->config.platform.mutex_lock(producer->mutex);
-            ve_tls_key_queue_unreserve(producer, nk_rb);
-            producer->config.platform.mutex_unlock(producer->mutex);
-        }
+        ve_tls_manager_release_task_key_slot(producer, t);
         ve_tls_send_task_free(t);
         return -1;
     }
@@ -308,21 +336,205 @@ static int ve_tls_manager_push_send_task(ve_tls_producer * producer, ve_tls_send
                 ve_tls_manager_drop_range(producer, t->batch_bytes, t->start_id, t->end_id, "SendQueueFull", "send queue full");
             }
         }
-        if (!producer->fast_send) {
-            const char * nk_rb = ve_tls_normalize_hash_key(producer, t->hash_key);
-            producer->config.platform.mutex_lock(producer->mutex);
-            ve_tls_key_queue_unreserve(producer, nk_rb);
-            producer->config.platform.mutex_unlock(producer->mutex);
-        }
+        ve_tls_manager_release_task_key_slot(producer, t);
         ve_tls_send_task_free(t);
         return -1;
     }
     if (!producer->fast_send) {
         producer->config.platform.mutex_lock(producer->mutex);
+        producer->send_cond_seq++;
         producer->config.platform.cond_broadcast(producer->send_cond);
         producer->config.platform.mutex_unlock(producer->mutex);
     }
+    if (producer->use_global_env) {
+        ve_tls_env_notify(producer);
+    }
     return 0;
+}
+
+/* Leave integrity failures with the caller so it can rebuild from WAL. */
+static int ve_tls_manager_submit_valid(ve_tls_producer * p, ve_tls_send_task * task) {
+    const char * code = NULL, * message = NULL;
+    ve_tls_manager_emit_batch_sealed(p, task);
+    int rc = ve_tls_manager_prepare_send_task(p, task, &code, &message);
+    if (rc == VE_TLS_PREPARE_INTEGRITY_FAILED) return rc;
+    if (rc == 0) return ve_tls_manager_push_send_task(p, task);
+    ve_tls_manager_drop_range(p, task->batch_bytes, task->start_id, task->end_id, code, message);
+    ve_tls_manager_release_task_key_slot(p, task);
+    ve_tls_send_task_free(task);
+    return -1;
+}
+
+typedef struct {
+    ve_tls_producer *producer;
+    const char *hash_key;
+    size_t credit;
+    int raw;
+} ve_tls_pb_rebuild;
+
+static void ve_tls_rebuild_one(ve_tls_pb_rebuild *batch, ve_tls_persistent_record *record) {
+    ve_tls_producer *p = batch->producer;
+    int64_t id = record->log_id;
+    const unsigned char *payload = record->payload;
+    size_t size = record->payload_size, bad = 0;
+    if (record->recovery_crc != VE_TLS_RECOVERY_CRC_OK) {
+        ve_tls_metrics_emit(p, "pb_wal_record_invalid", id, 0);
+        ve_tls_manager_drop_item(p, size, id, "InvalidProtobuf", "invalid WAL record retained");
+        return; /* Continue to healthy neighbors. No individual or range ACK. */
+    }
+    if (strcmp(ve_tls_normalize_hash_key(p, record->hash_key), batch->hash_key) != 0) {
+        ve_tls_manager_drop_item(p, size, id, "WalRecordMismatch", "WAL routing key mismatch, record retained");
+        return;
+    }
+    if (!(batch->raw ? ve_tls_pb_validate_batch(payload, size, -1, &bad)
+                     : ve_tls_pb_validate_entry(payload, size, &bad))) {
+        ve_tls_metrics_emit(p, "pb_wal_record_invalid", id, (int64_t)bad);
+        ve_tls_manager_drop_item(p, size, id, "InvalidProtobuf", "invalid WAL record retained");
+        return; /* Continue to healthy neighbors. No individual or range ACK. */
+    }
+    if (ve_tls_wal_crc32(payload, size) != record->payload_crc32) {
+        ve_tls_metrics_emit(p, "pb_wal_record_invalid", id, 0);
+        ve_tls_manager_drop_item(p, size, id, "PayloadIntegrityFailed", "WAL payload changed after read");
+        return;
+    }
+    ve_tls_send_task one = {0};
+    if (batch->raw) {
+        one.body = record->payload;
+        record->payload = NULL;
+        one.body_size = one.raw_body_size = one.batch_bytes = size;
+        one.raw_body_crc32 = record->payload_crc32;
+        one.has_raw_body_crc32 = 1;
+        one.is_raw = 1;
+        one.hash_key = record->hash_key;
+        record->hash_key = NULL;
+        one.log_count = 1; /* A Raw WAL admission owns one ID, even for multiple logs. */
+        one.earliest = one.latest = record->raw_time_ms;
+        one.start_id = one.end_id = id;
+    } else {
+        unsigned char *rewritten = NULL;
+        int64_t now = p->config.platform.time_ms ? p->config.platform.time_ms() : 0;
+        if (id <= p->persistent->recovered_max_log_id && p->config.persistent_max_log_delay_ms > 0 &&
+            record->enqueue_time_ms > 0 && now > record->enqueue_time_ms &&
+            now - record->enqueue_time_ms > p->config.persistent_max_log_delay_ms &&
+            p->config.persistent_expired_log_policy == VE_TLS_PEXPIRED_REWRITE) {
+            size_t rewritten_size;
+            int rc = ve_tls_log_payload_rewrite_time(payload, size, now, &rewritten, &rewritten_size);
+            if (rc == -1) goto allocation_failed;
+            if (rc == 0) { payload = rewritten; size = rewritten_size; }
+        }
+        int64_t timestamp = ve_tls_log_payload_time_ms(payload, size);
+        ve_tls_log_group_builder entry = {
+            .norm_key = record->hash_key, .logs = (unsigned char *)payload, .logs_len = size,
+            .logs_crc = rewritten ? ve_tls_wal_crc32_update(UINT32_MAX, payload, size)
+                                  : record->payload_crc32 ^ UINT32_MAX,
+            .log_count = 1, .start_id = id, .end_id = id, .earliest = timestamp, .latest = timestamp
+        };
+        /* Independent copy encoder, never reuses the rejected aggregate's bytes. */
+        int rc = ve_tls_builder_to_send_task(p, &entry, &one);
+        ve_tls_payload_free(rewritten);
+        if (rc != 0) goto allocation_failed;
+        if (one.integrity_failed) {
+            ve_tls_metrics_emit(p, "pb_batch_crc_mismatch", id, id);
+            ve_tls_manager_drop_item(p, size, id, "PayloadIntegrityFailed", "rebuilt WAL payload changed");
+            ve_tls_send_task_free(&one);
+            return;
+        }
+        if (!ve_tls_pb_validate_batch(one.body, one.body_size, 1, &bad)) {
+            ve_tls_manager_drop_item(p, size, id, "InvalidProtobuf", "rebuilt WAL envelope invalid, record retained");
+            ve_tls_send_task_free(&one);
+            return;
+        }
+    }
+    /* Reuse the rejected body's reservation first; reserve only the extra
+     * bytes required by the separate envelopes. No full WAL batch copy. */
+    size_t used = batch->credit < one.body_size ? batch->credit : one.body_size;
+    if (one.body_size > used && ve_tls_producer_reserve_wal_scratch(p, one.body_size - used) != 0) {
+        ve_tls_manager_drop_item(p, size, id, "BufferFull", "WAL rebuild has no send budget, record retained");
+        ve_tls_send_task_free(&one);
+        return;
+    }
+    batch->credit -= used;
+    one.scratch_owner = p;
+    one.scratch_held = one.body_size;
+    int rc = ve_tls_manager_submit_valid(p, &one);
+    if (rc == 0) {
+        ve_tls_metrics_emit(p, "pb_wal_rebuild_succeeded", 1, id);
+    } else if (rc == VE_TLS_PREPARE_INTEGRITY_FAILED) {
+        ve_tls_manager_drop_item(p, size, id, "PayloadIntegrityFailed", "rebuilt WAL payload changed before send");
+        ve_tls_send_task_free(&one);
+    }
+    return;
+
+allocation_failed:
+    ve_tls_manager_drop_item(p, size, id, "MemoryAllocFailed", "unable to rebuild WAL record, record retained");
+}
+
+static void ve_tls_manager_validate_and_submit(ve_tls_producer *p, ve_tls_send_task *task,
+    const ve_tls_wal_span *first_span, const ve_tls_log_group_builder *builder) {
+    int raw = !builder;
+    size_t count = raw ? 1 : builder->wal_count;
+    int64_t first_id = task->start_id, last_id = task->end_id;
+    int known_range = !p->persistent || (first_id > 0 && last_id >= first_id &&
+        (uint64_t)(last_id - first_id) + 1 == count);
+    int count_matches = raw || (task->log_count > 0 &&
+        (!p->persistent || (size_t)task->log_count == count));
+    size_t bad = 0;
+    int valid = ve_tls_pb_validate_batch(task->body, task->body_size, raw ? -1 : task->log_count, &bad);
+    if (task->integrity_failed) {
+        ve_tls_metrics_emit(p, "pb_batch_crc_mismatch", first_id, last_id);
+    }
+    if (!valid || !known_range || !count_matches) {
+        ve_tls_metrics_emit(p, "pb_batch_invalid", first_id, (int64_t)(valid ? task->body_size : bad));
+    } else if (!task->integrity_failed) {
+        if (ve_tls_manager_submit_valid(p, task) != VE_TLS_PREPARE_INTEGRITY_FAILED) return;
+        task->integrity_failed = 1;
+    }
+    if (!p->persistent) {
+        ve_tls_metric_inc_u64(&p->m_logs_dropped_total, task->log_count > 0 ? (uint64_t)task->log_count : 1);
+        ve_tls_metric_inc_u64(&p->m_bytes_dropped_total, task->batch_bytes);
+        ve_tls_manager_drop_range(p, task->batch_bytes, task->start_id, task->end_id,
+            task->integrity_failed ? "PayloadIntegrityFailed" : "InvalidProtobuf",
+            task->integrity_failed ? "protobuf payload changed before enqueue" : "invalid protobuf before compression");
+        ve_tls_manager_release_task_key_slot(p, task);
+        ve_tls_send_task_free(task);
+        return;
+    }
+    char *key = task->hash_key;
+    int batch_slot_reserved = task->key_slot_reserved;
+    task->key_slot_reserved = 0;
+    ve_tls_pb_rebuild batch = {
+        .producer = p, .hash_key = ve_tls_normalize_hash_key(p, key),
+        .credit = task->scratch_held, .raw = raw
+    };
+    task->hash_key = NULL;
+    task->scratch_owner = NULL;
+    task->scratch_held = 0;
+    ve_tls_send_task_free(task);
+    if (known_range) {
+        for (size_t i = 0; i < count; ++i) {
+            int64_t id = first_id + (int64_t)i;
+            const ve_tls_wal_span *span = i == 0 ? first_span : &builder->wal_more[i - 1];
+            ve_tls_persistent_record record = {0};
+            int rc = ve_tls_persistent_reread_record(p->persistent, span, id, &record);
+            if (rc == VE_TLS_PERSISTENT_RECOVER_IO_ERROR)
+                rc = ve_tls_persistent_reread_record(p->persistent, span, id, &record);
+            if (rc == 1) ve_tls_rebuild_one(&batch, &record);
+            if (rc < 0) {
+                ve_tls_metrics_emit(p, "pb_wal_reread_failed", id, rc);
+                ve_tls_manager_drop_item(p, span->size, id, "WalRereadFailed", "unable to verify original WAL frame, record retained");
+            }
+            ve_tls_persistent_record_free(&record);
+        }
+    } else {
+        ve_tls_manager_drop_range(p, 0, first_id, last_id, "WalRecordMismatch", "WAL batch identity mismatch, records retained");
+    }
+    if (batch_slot_reserved) {
+        p->config.platform.mutex_lock(p->mutex);
+        ve_tls_key_queue_unreserve(p, batch.hash_key);
+        p->config.platform.mutex_unlock(p->mutex);
+    }
+    ve_tls_producer_release_scratch_bytes(p, batch.credit);
+    ve_tls_free(key);
 }
 
 static int ve_tls_manager_requeue_item(ve_tls_producer * producer, const ve_tls_log_item * item) {
@@ -470,6 +682,10 @@ static void * ve_tls_worker_main_builder(void * arg) {
                 }
                 ve_tls_log_group_builder * b = q->builder;
                 q->builder = NULL;
+                if (!producer->fast_send) {
+                    q->reserved_pending++;
+                    b->key_slot_reserved = 1;
+                }
                 b->next = NULL;
                 if (producer->sealed_tail) {
                     producer->sealed_tail->next = b;
@@ -486,9 +702,18 @@ static void * ve_tls_worker_main_builder(void * arg) {
 
         for (;;) {
             ve_tls_log_item item;
+            int raw_slot_reserved = 0;
             producer->config.platform.mutex_lock(producer->mutex);
             int ok = ve_tls_queue_pop(producer, &item);
-            if (ok == 0 && producer->persistent) producer->scratch_bytes += item.size;
+            if (ok == 0) {
+                if (producer->persistent) producer->scratch_bytes += item.size;
+                if (!producer->fast_send) {
+                    const char * nk_raw = ve_tls_normalize_hash_key(producer, item.hash_key);
+                    if (ve_tls_key_queue_reserve(producer, nk_raw) == 0) {
+                        raw_slot_reserved = 1;
+                    }
+                }
+            }
             producer->config.platform.mutex_unlock(producer->mutex);
             if (ok != 0) {
                 break;
@@ -498,6 +723,9 @@ static void * ve_tls_worker_main_builder(void * arg) {
             t.body = item.data;
             t.body_size = item.size;
             t.raw_body_size = item.size;
+            t.raw_body_crc32 = item.raw_body_crc32;
+            t.has_raw_body_crc32 = 1;
+            t.is_raw = 1;
             t.log_count = 1;
             t.earliest = item.time_ms;
             t.latest = item.time_ms;
@@ -505,24 +733,14 @@ static void * ve_tls_worker_main_builder(void * arg) {
             t.start_id = item.id;
             t.end_id = item.id;
             t.hash_key = item.hash_key;
+            t.key_slot_reserved = raw_slot_reserved;
             if (producer->persistent) {
                 t.scratch_owner = producer;
                 t.scratch_held = item.size;
             }
             item.data = NULL;
             item.hash_key = NULL;
-            ve_tls_manager_emit_batch_sealed(producer, &t);
-            const char * err_code = NULL;
-            const char * err_msg = NULL;
-            if (ve_tls_manager_prepare_send_task(producer, &t, &err_code, &err_msg) != 0) {
-                ve_tls_manager_drop_range(producer, t.batch_bytes, t.start_id, t.end_id, err_code ? err_code : "ClientError", err_msg ? err_msg : "drop");
-                ve_tls_send_task_free(&t);
-                continue;
-            }
-            if (ve_tls_manager_push_send_task(producer, &t) != 0) {
-                ve_tls_free(item.data);
-                ve_tls_free(item.hash_key);
-            }
+            ve_tls_manager_validate_and_submit(producer, &t, &item.wal_span, NULL);
         }
 
         while (sealed) {
@@ -545,6 +763,8 @@ static void * ve_tls_worker_main_builder(void * arg) {
             if (move_rc != VE_TLS_BUILDER_MOVE_OK) {
                 ve_tls_manager_drop_range(producer, bytes_in_builder, b->start_id, b->end_id, "MemoryAllocFailed", "build body failed");
             } else {
+                t.key_slot_reserved = b->key_slot_reserved;
+                b->key_slot_reserved = 0;
                 int transfer_rc = 0;
                 if (producer->persistent) {
                     transfer_rc = ve_tls_producer_transfer_wal_body(producer, &t, bytes_in_builder);
@@ -553,21 +773,20 @@ static void * ve_tls_worker_main_builder(void * arg) {
                 if (transfer_rc != 0) {
                     ve_tls_manager_drop_range(producer, t.batch_bytes, t.start_id, t.end_id,
                         "ProducerClosed", "producer stopped while preparing WAL batch");
+                    ve_tls_manager_release_task_key_slot(producer, &t);
                     ve_tls_send_task_free(&t);
                 } else {
-                    ve_tls_manager_emit_batch_sealed(producer, &t);
-                    const char * err_code = NULL;
-                    const char * err_msg = NULL;
-                    if (ve_tls_manager_prepare_send_task(producer, &t, &err_code, &err_msg) != 0) {
-                        ve_tls_manager_drop_range(producer, t.batch_bytes, t.start_id, t.end_id, err_code ? err_code : "ClientError", err_msg ? err_msg : "drop");
-                        ve_tls_send_task_free(&t);
-                    } else {
-                        (void)ve_tls_manager_push_send_task(producer, &t);
-                    }
+                    ve_tls_manager_validate_and_submit(producer, &t, &b->wal_span, b);
                 }
             }
             producer->config.platform.mutex_lock(producer->mutex);
+            if (b->key_slot_reserved) {
+                const char * nk_rb = ve_tls_normalize_hash_key(producer, b->norm_key);
+                ve_tls_key_queue_unreserve(producer, nk_rb);
+                b->key_slot_reserved = 0;
+            }
             if (b->recovered) producer->recovery_builders--;
+            bytes_in_builder += b->wal_more_cap * sizeof(*b->wal_more);
             if (producer->queue_bytes >= bytes_in_builder) {
                 producer->queue_bytes -= bytes_in_builder;
             } else {

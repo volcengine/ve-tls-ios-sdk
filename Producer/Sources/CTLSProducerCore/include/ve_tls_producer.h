@@ -13,7 +13,8 @@
 #define VE_TLS_CONFIG_VERSION_1 1u
 #define VE_TLS_CONFIG_VERSION_2 2u
 #define VE_TLS_CONFIG_VERSION_3 3u
-#define VE_TLS_CONFIG_VERSION_CURRENT VE_TLS_CONFIG_VERSION_3
+#define VE_TLS_CONFIG_VERSION_4 4u
+#define VE_TLS_CONFIG_VERSION_CURRENT VE_TLS_CONFIG_VERSION_4
 
 VE_TLS_BEGIN_DECLS
 
@@ -272,6 +273,10 @@ typedef struct {
     void * delivery_diagnostic_param;
     /* When enabled, retry transient HTTP 408/499 and selected HTTP 400 codes. */
     int32_t retry_transient_http_errors;
+    /* Version 4 tail. When enabled (1), rewrite KV Log.Time to the client send
+     * time before each PutLogs attempt. Stored as int64_t so its offset aligns
+     * with the legacy V3 sizeof(ve_tls_config) across 32-bit and 64-bit ABIs. */
+    int64_t rewrite_log_time_on_send;
 } ve_tls_config;
 
 /* Size of the pre-versioned layout consumed by the legacy init/create APIs. */
@@ -281,7 +286,9 @@ typedef struct {
 /* Exact layout size used by version 2 callers. */
 #define VE_TLS_CONFIG_VERSION_2_SIZE offsetof(ve_tls_config, memory_retry_retention_ms)
 /* Exact layout size used by version 3 callers. */
-#define VE_TLS_CONFIG_VERSION_3_SIZE sizeof(ve_tls_config)
+#define VE_TLS_CONFIG_VERSION_3_SIZE offsetof(ve_tls_config, rewrite_log_time_on_send)
+/* Exact layout size used by version 4 callers. */
+#define VE_TLS_CONFIG_VERSION_4_SIZE sizeof(ve_tls_config)
 
 /*
  * Send callbacks are synchronous SDK calls, including on worker threads,
@@ -419,7 +426,10 @@ VE_TLS_API size_t ve_tls_producer_get_buffered_bytes(ve_tls_producer * producer)
  * Producer drains accepted records when send memory becomes available.
  * The with_id variants publish an ID for a committed or uncertain WAL
  * record. A pre-write rejection or a confirmed rollback leaves the ID at
- * zero. A complete write followed by a sync error keeps its ID. */
+ * zero. A complete write followed by a sync error keeps its ID.
+ * Raw input is a complete serialized TLS LogGroupList. Admission and
+ * delivery are separate: a malformed raw body reports a local send failure;
+ * its WAL ID stays unconfirmed. */
 VE_TLS_API ve_tls_result ve_tls_producer_add_log_raw(ve_tls_producer * producer, const char * log_buf, size_t log_size, int flush);
 VE_TLS_API ve_tls_result ve_tls_producer_add_log_raw_time_parts(ve_tls_producer * producer, int64_t time_ms, int32_t has_time_ns, uint32_t time_ns, const char * log_buf, size_t log_size, int flush);
 VE_TLS_API ve_tls_result ve_tls_producer_add_log_raw_with_id(ve_tls_producer * producer, const char * log_buf, size_t log_size, int flush, int64_t * out_log_id);

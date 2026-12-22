@@ -1,8 +1,16 @@
 #include "ve_tls_persistent_format.h"
 
 #include "ve_tls_alloc.h"
+#include "ve_tls_payload_alloc.h"
 
+#include <stdatomic.h>
 #include <string.h>
+#if defined(VE_TLS_ENABLE_PTHREAD)
+#include <pthread.h>
+#endif
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__)) && (defined(__clang__) || defined(__GNUC__))
+#include <sys/auxv.h>
+#endif
 
 static void write_u16_le(unsigned char * p, uint16_t v) {
     p[0] = (unsigned char)(v & 0xffu);
@@ -76,15 +84,257 @@ static const uint32_t crc32_table[256] = {
     0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u, 0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du
 };
 
-uint32_t ve_tls_wal_crc32_update(uint32_t crc, const unsigned char * buf, size_t size) {
-    for (size_t i = 0; i < size; i++) {
-        crc = crc32_table[(crc ^ (uint32_t)buf[i]) & 0xFFu] ^ (crc >> 8);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define VE_TLS_CRC32_LITTLE_ENDIAN 1
+#else
+#define VE_TLS_CRC32_LITTLE_ENDIAN 0
+#endif
+
+#if VE_TLS_CRC32_LITTLE_ENDIAN && !defined(VE_TLS_CRC32_FORCE_SLICE8) && defined(__aarch64__) && \
+    (defined(__ARM_FEATURE_CRC32) || \
+     ((defined(__linux__) || defined(__ANDROID__)) && (defined(__clang__) || defined(__GNUC__))))
+#define VE_TLS_CRC32_HAVE_ARM64_HW 1
+#else
+#define VE_TLS_CRC32_HAVE_ARM64_HW 0
+#endif
+
+#if VE_TLS_CRC32_HAVE_ARM64_HW
+#if !defined(__ARM_FEATURE_CRC32)
+#if defined(__clang__)
+__attribute__((target("crc")))
+#else
+__attribute__((target("+crc")))
+#endif
+#endif
+static uint32_t ve_tls_crc32_arm64_hw(uint32_t crc, const unsigned char * buf, size_t size) {
+    size_t i = 0;
+    while (i + 32 <= size) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, buf + i, 8);
+        memcpy(&v1, buf + i + 8, 8);
+        memcpy(&v2, buf + i + 16, 8);
+        memcpy(&v3, buf + i + 24, 8);
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(crc) : "r"(v0));
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(crc) : "r"(v1));
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(crc) : "r"(v2));
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(crc) : "r"(v3));
+        i += 32;
+    }
+    while (i + 8 <= size) {
+        uint64_t v;
+        memcpy(&v, buf + i, 8);
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(crc) : "r"(v));
+        i += 8;
+    }
+    if (i + 4 <= size) {
+        uint32_t v;
+        memcpy(&v, buf + i, 4);
+        __asm__("crc32w %w0, %w0, %w1" : "+r"(crc) : "r"(v));
+        i += 4;
+    }
+    if (i + 2 <= size) {
+        uint16_t v;
+        memcpy(&v, buf + i, 2);
+        __asm__("crc32h %w0, %w0, %w1" : "+r"(crc) : "r"((uint32_t)v));
+        i += 2;
+    }
+    if (i < size) {
+        __asm__("crc32b %w0, %w0, %w1" : "+r"(crc) : "r"((uint32_t)buf[i]));
     }
     return crc;
 }
 
-static uint32_t crc32_bytes(const unsigned char * buf, size_t size) {
+#if !defined(__ARM_FEATURE_CRC32)
+static _Atomic int g_arm64_crc32_cap;
+
+static int ve_tls_arm64_has_crc32(void) {
+    int state = atomic_load_explicit(&g_arm64_crc32_cap, memory_order_relaxed);
+    if (state != 0) {
+        return state == 2;
+    }
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    /* Linux / Android AArch64 HWCAP_CRC32 = (1UL << 7). */
+    state = (hwcap & (1UL << 7)) ? 2 : 1;
+    atomic_store_explicit(&g_arm64_crc32_cap, state, memory_order_relaxed);
+    return state == 2;
+}
+#endif
+#endif /* VE_TLS_CRC32_HAVE_ARM64_HW */
+
+#if !defined(VE_TLS_ENABLE_PTHREAD)
+static void ve_tls_crc32_call_once(_Atomic int * state, void (*init_fn)(void)) {
+    if (atomic_load_explicit(state, memory_order_acquire) == 2) {
+        return;
+    }
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+        init_fn();
+        atomic_store_explicit(state, 2, memory_order_release);
+        return;
+    }
+    while (atomic_load_explicit(state, memory_order_acquire) != 2) {
+        /* Brief spin while the winning thread initializes the lookup table. */
+    }
+}
+#endif
+
+#if VE_TLS_CRC32_LITTLE_ENDIAN && !(VE_TLS_CRC32_HAVE_ARM64_HW && defined(__ARM_FEATURE_CRC32))
+static uint32_t g_crc32_slice8[8][256];
+#if defined(VE_TLS_ENABLE_PTHREAD)
+static pthread_once_t g_crc32_slice8_once = PTHREAD_ONCE_INIT;
+#else
+static _Atomic int g_crc32_slice8_state;
+#endif
+
+static void ve_tls_crc32_init_slice8(void) {
+    for (size_t i = 0; i < 256; i++) {
+        g_crc32_slice8[0][i] = crc32_table[i];
+    }
+    for (size_t t = 1; t < 8; t++) {
+        for (size_t i = 0; i < 256; i++) {
+            uint32_t c = g_crc32_slice8[t - 1][i];
+            g_crc32_slice8[t][i] = (c >> 8) ^ crc32_table[c & 0xFFu];
+        }
+    }
+}
+
+static uint32_t ve_tls_crc32_slice8(uint32_t crc, const unsigned char * buf, size_t size) {
+#if defined(VE_TLS_ENABLE_PTHREAD)
+    pthread_once(&g_crc32_slice8_once, ve_tls_crc32_init_slice8);
+#else
+    ve_tls_crc32_call_once(&g_crc32_slice8_state, ve_tls_crc32_init_slice8);
+#endif
+    size_t i = 0;
+    while (i + 8 <= size) {
+        uint32_t lo, hi;
+        memcpy(&lo, buf + i, 4);
+        memcpy(&hi, buf + i + 4, 4);
+        crc ^= lo;
+        crc = g_crc32_slice8[7][crc & 0xFFu] ^
+              g_crc32_slice8[6][(crc >> 8) & 0xFFu] ^
+              g_crc32_slice8[5][(crc >> 16) & 0xFFu] ^
+              g_crc32_slice8[4][(crc >> 24) & 0xFFu] ^
+              g_crc32_slice8[3][hi & 0xFFu] ^
+              g_crc32_slice8[2][(hi >> 8) & 0xFFu] ^
+              g_crc32_slice8[1][(hi >> 16) & 0xFFu] ^
+              g_crc32_slice8[0][(hi >> 24) & 0xFFu];
+        i += 8;
+    }
+    while (i < size) {
+        crc = crc32_table[(crc ^ (uint32_t)buf[i]) & 0xFFu] ^ (crc >> 8);
+        i++;
+    }
+    return crc;
+}
+#endif
+
+uint32_t ve_tls_wal_crc32_update(uint32_t crc, const unsigned char * buf, size_t size) {
+    if (!buf || size == 0) {
+        return crc;
+    }
+#if VE_TLS_CRC32_HAVE_ARM64_HW
+#if defined(__ARM_FEATURE_CRC32)
+    return ve_tls_crc32_arm64_hw(crc, buf, size);
+#else
+    if (ve_tls_arm64_has_crc32()) {
+        return ve_tls_crc32_arm64_hw(crc, buf, size);
+    }
+    return ve_tls_crc32_slice8(crc, buf, size);
+#endif
+#elif VE_TLS_CRC32_LITTLE_ENDIAN
+    return ve_tls_crc32_slice8(crc, buf, size);
+#else
+    for (size_t i = 0; i < size; i++) {
+        crc = crc32_table[(crc ^ (uint32_t)buf[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc;
+#endif
+}
+
+uint32_t ve_tls_wal_crc32(const unsigned char * buf, size_t size) {
     return ve_tls_wal_crc32_update(UINT32_MAX, buf, size) ^ UINT32_MAX;
+}
+
+static uint32_t g_crc32_shift[32][32];
+#if defined(VE_TLS_ENABLE_PTHREAD)
+static pthread_once_t g_crc32_shift_once = PTHREAD_ONCE_INIT;
+#else
+static _Atomic int g_crc32_shift_state;
+#endif
+
+static uint32_t ve_tls_crc32_gf2_matrix_times(const uint32_t * mat, uint32_t vec) {
+    uint32_t sum = 0;
+    while (vec) {
+        if (vec & 1u) {
+            sum ^= *mat;
+        }
+        vec >>= 1;
+        mat++;
+    }
+    return sum;
+}
+
+static void ve_tls_crc32_gf2_matrix_square(uint32_t * square, const uint32_t * mat) {
+    for (int n = 0; n < 32; n++) {
+        square[n] = ve_tls_crc32_gf2_matrix_times(mat, mat[n]);
+    }
+}
+
+static void ve_tls_crc32_init_shift(void) {
+    uint32_t odd[32];
+    uint32_t even[32];
+    odd[0] = 0xEDB88320u;
+    uint32_t row = 1u;
+    for (int n = 1; n < 32; n++) {
+        odd[n] = row;
+        row <<= 1;
+    }
+    /* odd = 1 bit, even = 2 bits, odd = 4 bits, g_crc32_shift[0] = 8 bits (1 byte). */
+    ve_tls_crc32_gf2_matrix_square(even, odd);
+    ve_tls_crc32_gf2_matrix_square(odd, even);
+    ve_tls_crc32_gf2_matrix_square(g_crc32_shift[0], odd);
+    for (int k = 1; k < 32; k++) {
+        ve_tls_crc32_gf2_matrix_square(g_crc32_shift[k], g_crc32_shift[k - 1]);
+    }
+}
+
+uint32_t ve_tls_wal_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2) {
+    if (len2 == 0) {
+        return crc1;
+    }
+#if defined(VE_TLS_ENABLE_PTHREAD)
+    pthread_once(&g_crc32_shift_once, ve_tls_crc32_init_shift);
+#else
+    ve_tls_crc32_call_once(&g_crc32_shift_state, ve_tls_crc32_init_shift);
+#endif
+    for (int k = 0; k < 32 && len2 != 0; k++) {
+        if (len2 & 1u) {
+            crc1 = ve_tls_crc32_gf2_matrix_times(g_crc32_shift[k], crc1);
+        }
+        len2 >>= 1;
+    }
+    if (len2 != 0) {
+        uint32_t odd[32];
+        uint32_t even[32];
+        memcpy(odd, g_crc32_shift[31], sizeof(odd));
+        do {
+            ve_tls_crc32_gf2_matrix_square(even, odd);
+            if (len2 & 1u) {
+                crc1 = ve_tls_crc32_gf2_matrix_times(even, crc1);
+            }
+            len2 >>= 1;
+            if (len2 == 0) {
+                break;
+            }
+            ve_tls_crc32_gf2_matrix_square(odd, even);
+            if (len2 & 1u) {
+                crc1 = ve_tls_crc32_gf2_matrix_times(odd, crc1);
+            }
+            len2 >>= 1;
+        } while (len2 != 0);
+    }
+    return crc1 ^ crc2;
 }
 
 static size_t ext_metadata_size(const ve_tls_persistent_record_view * view) {
@@ -162,7 +412,6 @@ int ve_tls_persistent_record_encode(unsigned char * out, size_t out_cap, const v
     write_u32_le(out + 4, (uint32_t)total_len);
     write_u64_le(out + 8, (uint64_t)view->log_id);
     write_u32_le(out + 16, flags);
-    write_u32_le(out + 20, crc32_bytes(view->payload, view->payload_size));
     write_u32_le(out + 24, (uint32_t)ext_len);
     pos = VE_TLS_PERSISTENT_RECORD_HEADER_SIZE;
     if (hash_key_ext_len > 0) {
@@ -179,7 +428,7 @@ int ve_tls_persistent_record_encode(unsigned char * out, size_t out_cap, const v
         write_u16_le(out + pos + 2, 16);
         write_u32_le(out + pos + 4, view->record_version);
         write_u64_le(out + pos + 8, (uint64_t)view->enqueue_time_ms);
-        write_u32_le(out + pos + 16, crc32_bytes(out + pos + 4, 12));
+        write_u32_le(out + pos + 16, ve_tls_wal_crc32(out + pos + 4, 12));
         pos += metadata_ext_len;
     }
     if (view->raw_time_ms) {
@@ -190,6 +439,11 @@ int ve_tls_persistent_record_encode(unsigned char * out, size_t out_cap, const v
         pos += 4 + 8;
     }
     memcpy(out + pos, view->payload, view->payload_size);
+    uint32_t payload_crc = ve_tls_wal_crc32(out + pos, view->payload_size);
+    if (view->has_payload_crc32 && payload_crc != view->payload_crc32) {
+        return VE_TLS_PERSISTENT_RECORD_BAD_CRC;
+    }
+    write_u32_le(out + 20, payload_crc);
     *out_size = total_len;
     return 0;
 }
@@ -259,7 +513,7 @@ int ve_tls_persistent_record_decode(const unsigned char * buf, size_t size, ve_t
                 }
                 metadata_version = read_u32_le(buf + pos);
                 metadata_crc = read_u32_le(buf + pos + 12);
-                if (crc32_bytes(buf + pos, 12) != metadata_crc) {
+                if (ve_tls_wal_crc32(buf + pos, 12) != metadata_crc) {
                     bad_metadata_crc = 1;
                 } else if (metadata_version != VE_TLS_PERSISTENT_RECORD_VERSION_LEGACY &&
                     metadata_version != VE_TLS_PERSISTENT_RECORD_VERSION_CURRENT) {
@@ -285,20 +539,26 @@ int ve_tls_persistent_record_decode(const unsigned char * buf, size_t size, ve_t
         ve_tls_persistent_record_free(out);
         return -1;
     }
-    if (bad_metadata_crc || crc32_bytes(buf + pos, payload_size) != payload_crc) {
+    if (bad_metadata_crc) {
         ve_tls_persistent_record_free(out);
         out->log_id = (int64_t)read_u64_le(buf + 8);
         return VE_TLS_PERSISTENT_RECORD_BAD_CRC;
     }
-    out->payload = (unsigned char *)ve_tls_malloc(payload_size);
+    out->payload = (unsigned char *)ve_tls_payload_malloc(payload_size);
     if (!out->payload) {
         ve_tls_persistent_record_free(out);
         return -1;
     }
     memcpy(out->payload, buf + pos, payload_size);
+    if (ve_tls_wal_crc32(out->payload, payload_size) != payload_crc) {
+        ve_tls_persistent_record_free(out);
+        out->log_id = (int64_t)read_u64_le(buf + 8);
+        return VE_TLS_PERSISTENT_RECORD_BAD_CRC;
+    }
     out->log_id = (int64_t)read_u64_le(buf + 8);
     out->flags = flags;
     out->payload_size = payload_size;
+    out->payload_crc32 = payload_crc;
     return 0;
 }
 
@@ -307,6 +567,6 @@ void ve_tls_persistent_record_free(ve_tls_persistent_record * record) {
         return;
     }
     ve_tls_free(record->hash_key);
-    ve_tls_free(record->payload);
+    ve_tls_payload_free(record->payload);
     memset(record, 0, sizeof(*record));
 }

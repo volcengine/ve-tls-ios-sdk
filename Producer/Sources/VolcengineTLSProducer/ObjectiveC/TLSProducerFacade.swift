@@ -458,6 +458,10 @@ public final class TLSProducerConfiguration: NSObject {
     /// WAL recovery age in whole seconds. Zero (the default) disables expiry.
     public var maxLogAge: TimeInterval
     public var expiredLogPolicy: TLSExpiredLogPolicy
+    /// When `YES`, rewrites outgoing protobuf `Log.Time` and batch time-window
+    /// headers to the client's current send time before each `PutLogs` attempt.
+    /// Default: `NO`.
+    public var rewriteLogTimeToSendTime: Bool
     public var unauthorizedPolicy: TLSUnauthorizedPolicy
     public var callbackQueue: DispatchQueue
     public var urlSessionConfiguration: URLSessionConfiguration
@@ -497,6 +501,7 @@ public final class TLSProducerConfiguration: NSObject {
         metadataTags = defaults.metadata.tags
         maxLogAge = defaults.maxLogAge
         expiredLogPolicy = defaults.expiredLogPolicy.objcValue
+        rewriteLogTimeToSendTime = defaults.rewriteLogTimeToSendTime
         unauthorizedPolicy = defaults.unauthorizedPolicy.objcValue
         callbackQueue = defaults.callbackQueue
         urlSessionConfiguration = defaults.urlSessionConfiguration
@@ -569,6 +574,7 @@ public final class TLSProducerConfiguration: NSObject {
             metadata: metadata,
             maxLogAge: maxLogAge,
             expiredLogPolicy: expiredPolicy,
+            rewriteLogTimeToSendTime: rewriteLogTimeToSendTime,
             unauthorizedPolicy: unauthorizedPolicy,
             callbackQueue: callbackQueue,
             urlSessionConfiguration: urlSessionConfiguration,

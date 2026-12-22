@@ -43,6 +43,7 @@ final class ProducerConfigurationDefaultsTests: XCTestCase {
         // Expiry
         XCTAssertEqual(config.maxLogAge, 0, accuracy: 0.0001)
         XCTAssertEqual(config.expiredLogPolicy, .rewriteTimestamp)
+        XCTAssertFalse(config.rewriteLogTimeToSendTime)
         XCTAssertEqual(config.unauthorizedPolicy, .retain)
 
         // producerID

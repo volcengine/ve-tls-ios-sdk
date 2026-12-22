@@ -125,6 +125,7 @@ typedef void (^TLSRealCoreAdapterDiagnosticHandler)(
                        persistentDirectory:(nullable NSString *)persistentDirectory
                            maxLogAgeSeconds:(NSInteger)maxLogAgeSeconds
                           expiredLogPolicy:(NSInteger)expiredLogPolicy
+                  rewriteLogTimeToSendTime:(BOOL)rewriteLogTimeToSendTime
                          authFailurePolicy:(NSInteger)authFailurePolicy
                              diagnosticSink:(nullable TLSRealCoreAdapterDiagnosticHandler)diagnosticSink
                              callbackQueue:(dispatch_queue_t)callbackQueue

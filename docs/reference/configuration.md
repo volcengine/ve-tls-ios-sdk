@@ -47,6 +47,7 @@
 | `metadata` | `ProducerMetadata` | 平台默认 | 可使用空字符串或空 tags；字符串不支持 NUL |
 | `maxLogAge` | `TimeInterval` | 0 | 非负、有限、整秒且不溢出 64 位毫秒；0 表示恢复 WAL 时不检查过期时间 |
 | `expiredLogPolicy` | `ExpiredLogPolicy` | `.rewriteTimestamp` | `maxLogAge` 大于 0 时，对恢复的过期日志改写当前时间或丢弃 |
+| `rewriteLogTimeToSendTime` | `Bool` | `false` | 开启后在每次 `PutLogs` 发送尝试前（含重试与 WAL 恢复）仅对外发临时副本改写 `Log.Time` 及批次头时间窗口为当前发送时间，不修改 WAL 原帧和业务 KV 字段 |
 | `unauthorizedPolicy` | `UnauthorizedPolicy` | `.retain` | 401/403 后保留或丢弃 |
 | `callbackQueue` | `DispatchQueue` | SDK 串行 utility 队列 | 指定回调执行环境；SDK 使用私有串行投递队列保证结果串行 |
 | `urlSessionConfiguration` | `URLSessionConfiguration` | `.ephemeral` | 支持 `.default` 和 `.ephemeral`。传入 `.background` 时返回配置错误。配置会被复制，并清除 cache、Cookie 和 credential storage |

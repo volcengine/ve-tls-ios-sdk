@@ -2,6 +2,13 @@
 
 VolcengineTLSProducer 的重要用户可见变更记录在此文件中。
 
+## 2.0.5
+
+- 集成 C Core `v0.3.7`（提交 `65ae8d7911d9a8618f69b0ae464eea9db149b484`），引入 PutLogs Protobuf 端到端完整性加固（全链路增量 CRC32、压缩前原始正文复核、严格 Protobuf 整包校验、发送/重试前 `wire_md5` 复核及持久化损坏批次 WAL 重读重建）。
+- 修复 C Core `v0.3.7` 新增本地完整性错误码的错误映射：`InvalidProtobuf` / `PayloadIntegrityFailed` 归类为 `ProducerError.internal`，`WalRereadFailed` / `WalRecordMismatch` 归类为 `ProducerError.persistence`，不再落入 `ProducerError.transport`。
+- 在 Swift `ProducerConfiguration` 与 Objective-C `TLSProducerConfiguration` 新增可选 `rewriteLogTimeToSendTime`（默认 `false` / `NO`），开启后在每次 `PutLogs` 发送尝试前（含重试与 WAL 恢复）将外发 `Log.Time` 与 `earliest-log-time` / `latest-log-time` 改写为发送时刻客户端时间，不修改 WAL 原帧和业务字段。
+- 同步 podspec 版本与请求 `User-Agent` 为 `volc-tls-ios/producer/v2.0.5`。
+
 ## 2.0.4
 
 - 集成 C Core `v0.3.6`，分批恢复 WAL 积压，在已打开的 Producer 中继续读取遇到临时错误的 WAL。

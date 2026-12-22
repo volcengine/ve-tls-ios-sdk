@@ -1,6 +1,7 @@
 #include "ve_tls_persistent.h"
 
 #include "ve_tls_alloc.h"
+#include "ve_tls_payload_alloc.h"
 #include "ve_tls_persistent_format.h"
 
 #include <stdatomic.h>
@@ -1053,7 +1054,7 @@ static unsigned char * persistent_get_append_buffer(ve_tls_persistent * persiste
     if (persistent->append_buf_cap >= size) {
         return persistent->append_buf;
     }
-    next = (unsigned char *)ve_tls_realloc(persistent->append_buf, size);
+    next = (unsigned char *)ve_tls_payload_realloc(persistent->append_buf, size);
     if (!next) {
         return NULL;
     }
@@ -1345,7 +1346,7 @@ static void persistent_close_locked(ve_tls_persistent * persistent, int lease_lo
     persistent->segment_meta = NULL;
     ve_tls_free(persistent->completed_ranges);
     persistent->completed_ranges = NULL;
-    ve_tls_free(persistent->append_buf);
+    ve_tls_payload_free(persistent->append_buf);
     persistent->append_buf = NULL;
     if (persistent->lease_fd >= 0) {
         if (lease_locked) {
@@ -1462,6 +1463,9 @@ static int persistent_append_locked(ve_tls_persistent * persistent, ve_tls_persi
             return -1;
         }
     }
+    rc = ve_tls_persistent_record_encode(record_buf, record_size, &view, &record_size);
+    if (rc == VE_TLS_PERSISTENT_RECORD_BAD_CRC) return VE_TLS_PERSISTENT_APPEND_INTEGRITY_FAILED;
+    if (rc != 0) return rc;
     if (*sampled < 0) {
         *sampled = persistent->overflow_policy == VE_TLS_PERSISTENT_OVERFLOW_DROP_NEWEST_SAMPLE &&
             should_treat_as_sampled(persistent, ++persistent->sample_sequence);
@@ -1478,8 +1482,7 @@ static int persistent_append_locked(ve_tls_persistent * persistent, ve_tls_persi
             return -1;
         }
     }
-    rc = ve_tls_persistent_record_encode(record_buf, record_size, &view, &record_size);
-    if (rc == 0) {
+    {
         rc = ve_tls_segment_store_append(&persistent->store, record_buf, record_size, ref);
         ve_tls_persistent_segment_meta * meta =
             get_segment_meta_slot(persistent, persistent->store.active_segment_id);
@@ -1690,6 +1693,10 @@ int ve_tls_persistent_recover_from(
             }
             read_rc = persistent_recover_next_locked(persistent, segment_id, &reader, &record, repair_tail);
             deliver = read_rc == 1 && !record_is_completed(persistent, record.log_id);
+            if (read_rc == 1) {
+                record.wal_span = (ve_tls_wal_span){segment_id, (uint32_t)(reader.offset - record_offset),
+                                                    record_offset, segment_generation};
+            }
             if (read_rc == 1 && record.recovery_crc != VE_TLS_RECOVERY_CRC_OK) {
                 if (meta) meta->has_bad_crc = 1;
                 if (meta && meta->can_retire_bad_crc && record.log_id > meta->min_log_id &&
@@ -1736,6 +1743,33 @@ int ve_tls_persistent_recover_from(
         }
     }
     return 0;
+}
+
+int ve_tls_persistent_reread_record(ve_tls_persistent *p, const ve_tls_wal_span *span,
+    int64_t expected_id, ve_tls_persistent_record *record) {
+    int fd = -1, rc = -1;
+    ve_tls_segment_reader reader = {0};
+    if (persistent_guard_enter(p, &fd) != 0) return -1;
+    if (persistent_heartbeat_and_validate_if_needed(p, 0) != 0) goto done;
+    if (record_is_completed(p, expected_id)) {
+        rc = 0;
+        goto done;
+    }
+    ve_tls_persistent_segment_meta *meta = get_segment_meta_slot(p, span->segment_id);
+    if (!meta || !meta->exists || meta->reset_generation != span->generation) goto done;
+    uint64_t end = span->offset + span->size;
+    if (ve_tls_segment_store_reader_open(&p->store, span->segment_id, end, &reader) != 0 ||
+        p->platform->file_seek(reader.file, (int64_t)span->offset, VE_TLS_FILE_SEEK_SET) < 0) {
+        rc = VE_TLS_PERSISTENT_RECOVER_IO_ERROR;
+        goto done;
+    }
+    reader.offset = span->offset;
+    rc = persistent_recover_next_locked(p, span->segment_id, &reader, record, 0);
+    if (rc == 0 || (rc == 1 && (reader.offset != end || record->log_id != expected_id))) rc = -1;
+done:
+    ve_tls_segment_store_reader_close(&p->store, &reader);
+    persistent_guard_leave(p, fd);
+    return rc;
 }
 
 typedef struct {
